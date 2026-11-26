@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -117,6 +118,7 @@ def test_valid_note_and_fixture():
         note_carrier = lab.sign(note)
         noted = lab.receive(note_carrier)
         require(noted["transport"] == {"status": "UNMEASURED"}, noted)
+        require(noted["execution"]["origin_attempt_id"] == "UNMEASURED", noted)
         require(noted["identity_check"]["status"] == "VERIFIED", noted)
         require(noted["identity_check"]["principal"] == "principal-a", noted)
         require(noted["policy_disposition"] == {"status": "ACCEPTED", "revision": "rev-1"}, noted)
@@ -671,20 +673,24 @@ def test_cli_ack_is_transport_only():
         require(done.stderr == b"", done.stderr)
         ack = json.loads(done.stdout)
         require(ack == {"status": "STORED", "recipient": lab.address, "attempt": attempt}, ack)
-        recorded = json.loads(subprocess.run(
-            [sys.executable, str(ROOT / "meta_coura.py"), "result", "--store", str(lab.store),
-             "--recipient", "worker:writer", "--principal", "principal-a",
-             "--request-id", body["request_id"]],
-            capture_output=True, timeout=20, cwd=str(ROOT), check=True).stdout)
-        require(recorded["transport"]["status"] == "UNMEASURED", recorded)
-        require(recorded["execution"]["status"] == "STORED", recorded)
+        read_result = [sys.executable, str(ROOT / "meta_coura.py"), "result", "--store", str(lab.store),
+                       "--recipient", "worker:writer", "--principal", "principal-a",
+                       "--request-id", body["request_id"]]
+        recorded = subprocess.run(read_result, capture_output=True, timeout=20, cwd=ROOT, check=True).stdout
+        first_result = json.loads(recorded)
+        require(first_result["transport"]["status"] == "UNMEASURED", recorded)
+        require(first_result["execution"]["status"] == "STORED", recorded)
+        require(first_result["execution"].get("origin_attempt_id") == attempt, "ORIGIN_FIRST_ATTEMPT")
         second_wire = json.dumps({
             "recipient": lab.address, "attempt": "cd" * 16,
             "payload": base64.b64encode(carrier).decode("ascii"),
         }, separators=(",", ":")).encode("ascii")
         again = subprocess.run(command, input=second_wire, capture_output=True, timeout=20, cwd=str(ROOT))
         require(again.returncode == 0, (again.returncode, again.stderr))
-        require(json.loads(again.stdout)["attempt"] == "cd" * 16, again.stdout)
+        require(json.loads(again.stdout) == {"status": "STORED", "recipient": lab.address, "attempt": "cd" * 16},
+                again.stdout)
+        after_retry = subprocess.run(read_result, capture_output=True, timeout=20, cwd=ROOT, check=True).stdout
+        require(after_retry == recorded, "ORIGIN_REPLAY_RETURNS_FIRST_RESULT")
         require(len(lab.effects()) == 1, lab.effects())
         refused = subprocess.run(command, input=json.dumps({
             "recipient": lab.address, "attempt": "ZZ", "payload": "YQ==",
@@ -693,6 +699,38 @@ def test_cli_ack_is_transport_only():
         require(refused.stdout == b"", refused.stdout)
         require(json.loads(refused.stderr)["status"] == "REFUSED", refused.stderr)
         require(len(lab.effects()) == 1, lab.effects())
+
+        # A row written before this field existed stays unmeasured after replay.
+        del first_result["execution"]["origin_attempt_id"]
+        legacy = json.dumps(first_result)
+        with closing(sqlite3.connect(lab.store)) as db, db:
+            db.execute("UPDATE requests SET result=? WHERE request_id=?", (legacy, body["request_id"]))
+        subprocess.run(command, input=second_wire, capture_output=True, timeout=20, cwd=ROOT, check=True)
+        legacy_result = lab.receiver.results(lab.principal, body["request_id"])
+        require(legacy_result["execution"].get("origin_attempt_id") == "UNMEASURED", "ORIGIN_LEGACY_UNMEASURED")
+        with closing(sqlite3.connect(lab.store)) as db:
+            require(db.execute("SELECT result FROM requests").fetchone()[0] == legacy, "ORIGIN_LEGACY_ROW_UNCHANGED")
+
+        # An attempt that fails after the effect insert must leave no origin behind.
+        rollback_body = lab.body(issued_at=now, expires_at=now + 600)
+        rollback_wire = {"recipient": lab.address, "attempt": "ef" * 16,
+                         "payload": base64.b64encode(lab.sign(rollback_body)).decode("ascii")}
+        with closing(sqlite3.connect(lab.store)) as db, db:
+            db.execute("CREATE TRIGGER fail_request BEFORE INSERT ON requests "
+                       "BEGIN SELECT RAISE(ABORT, 'test abort'); END")
+        failed = subprocess.run(command, input=json.dumps(rollback_wire).encode("ascii"),
+                                capture_output=True, timeout=20, cwd=ROOT)
+        require(failed.returncode == 1 and failed.stdout == b"", failed)
+        require(lab.receiver.results(lab.principal, rollback_body["request_id"]) is None, "ORIGIN_ROLLBACK_NO_RESULT")
+        require(len(lab.effects()) == 1, "ORIGIN_ROLLBACK_NO_EFFECT")
+        with closing(sqlite3.connect(lab.store)) as db, db:
+            db.execute("DROP TRIGGER fail_request")
+        rollback_wire["attempt"] = "12" * 16
+        subprocess.run(command, input=json.dumps(rollback_wire).encode("ascii"),
+                       capture_output=True, timeout=20, cwd=ROOT, check=True)
+        recovered = lab.receiver.results(lab.principal, rollback_body["request_id"])
+        require(recovered["execution"].get("origin_attempt_id") == "12" * 16, "ORIGIN_RETRY_AFTER_ROLLBACK")
+        require(len(lab.effects()) == 2, lab.effects())
 
 
 def test_cli_send_exit_matches_transport_receipt():

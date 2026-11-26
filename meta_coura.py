@@ -757,7 +757,7 @@ class Receiver:
             if signed.target not in allowed:
                 raise Rejected("Target is outside the receiver registration")
 
-    def _result(self, signed, effect_id):
+    def _result(self, signed, effect_id, origin_attempt_id):
         if signed.priority is None:
             priority_request = None
         else:
@@ -772,6 +772,7 @@ class Receiver:
             "execution": {
                 "status": "STORED" if signed.request_kind == "note" else "APPLIED",
                 "effect_id": effect_id, "request_id": signed.request_id,
+                "origin_attempt_id": origin_attempt_id,
             },
             "priority_request": priority_request,
             "priority_assessment": {
@@ -782,7 +783,7 @@ class Receiver:
                              separators=(",", ":"))
         return encoded, _load_result(encoded)
 
-    def _apply(self, db, signed):
+    def _apply(self, db, signed, origin_attempt_id):
         previous = db.execute(
             "SELECT body, signature, result FROM requests WHERE principal=? AND request_id=?",
             (signed.principal, signed.request_id)).fetchone()
@@ -800,7 +801,7 @@ class Receiver:
                 """INSERT INTO effects(principal, request_id, kind, target, text)
                    VALUES(?,?,?,?,?)""",
                 (signed.principal, signed.request_id, signed.request_kind, signed.target, signed.text))
-            encoded, parsed = self._result(signed, int(effect.lastrowid))
+            encoded, parsed = self._result(signed, int(effect.lastrowid), origin_attempt_id)
             db.execute(
                 "INSERT INTO requests(principal, request_id, envelope_id, body, signature, result) VALUES(?,?,?,?,?,?)",
                 (signed.principal, signed.request_id, signed.envelope_id, signed.raw,
@@ -810,11 +811,10 @@ class Receiver:
         return parsed
 
     def receive(self, carrier):
-        """Verify one carrier and apply at most one local effect.
+        """Apply one signed carrier without a transport attempt."""
+        return self._receive(carrier, "UNMEASURED")
 
-        ``transport.status`` is ``UNMEASURED``. This method does not observe a
-        Coura acknowledgement and does not invent one.
-        """
+    def _receive(self, carrier, origin_attempt_id):
         if type(carrier) is not bytes:
             raise Rejected("Encoded input is outside its declared byte bound")
         signed = unpack(carrier)
@@ -831,7 +831,7 @@ class Receiver:
                 raise Rejected("Registration changed after signature verification")
             verify_signature(current["public_key"], signed.raw, signed.signature)
             self.scope(current, signed, self.instant())
-            return self._apply(db, signed)
+            return self._apply(db, signed, origin_attempt_id)
 
     def results(self, principal, request_id):
         """Return the recorded application result, or None. This does not re-authorize."""
@@ -907,7 +907,10 @@ def _load_result(encoded):
     except UnicodeError as error:
         raise Rejected("Recorded result is unreadable") from error
     value = decode_json(raw, 8192)
-    if type(value) is not dict or set(value) != RESULT_FIELDS:
+    if type(value) is not dict or set(value) != RESULT_FIELDS or type(value["execution"]) is not dict:
+        raise Rejected("Recorded result is unreadable")
+    origin = value["execution"].setdefault("origin_attempt_id", "UNMEASURED")
+    if origin != "UNMEASURED" and (type(origin) is not str or ATTEMPT.fullmatch(origin) is None):
         raise Rejected("Recorded result is unreadable")
     return value
 
@@ -1033,7 +1036,7 @@ def _cmd_receive(args):
     if not carrier.startswith(b"{"):
         raise Rejected("Signed carrier must be a closed JSON object")
     Receiver(args.store, configured, args.target or [],
-             assessed_priority=_assessment_arg(args.urgent, args.important)).receive(carrier)
+             assessed_priority=_assessment_arg(args.urgent, args.important))._receive(carrier, wire["attempt"])
     # Transport acknowledgement only. The application result stays in the store.
     _print({"attempt": wire["attempt"], "recipient": configured, "status": "STORED"})
     return 0

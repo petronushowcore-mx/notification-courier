@@ -130,10 +130,14 @@ On success the process writes one transport acknowledgement and exits 0:
 {"status":"STORED","recipient":{"kind":"worker","id":"writer"},"attempt":"<the same attempt>"}
 ```
 
-That acknowledgement is only the command protocol. It is not the policy result.
-A direct `Receiver.receive` call records `transport.status` as `UNMEASURED`
-because that call does not observe Coura's journal. Read the application result
-with `results` or `meta_coura.py result`.
+The acknowledgement reports the attempt handled by this invocation. Read the
+application result with `results` or `meta_coura.py result`. Its
+`execution.origin_attempt_id` records the validated command transport attempt
+that first committed the effect. Replays leave that value intact, even when
+their acknowledgements name a later attempt. Direct Python receives and older
+rows without this field report `UNMEASURED`. This identifier is unsigned
+transport metadata. The result's `transport.status` remains `UNMEASURED`
+because the receiver does not check Coura's receipt journal.
 
 A policy or signature refusal exits nonzero. Coura then reports
 `OUTCOME_UNKNOWN` for that `meta:<envelope_id>` key and holds it. That hold is
@@ -151,7 +155,7 @@ committed row, and a later `send_data` of the same envelope is `SKIPPED`.
    registration, and compare the public key, revision, generation, active flag,
    recipient, scope, targets, and validity.
 5. In that same transaction, enforce one use of the logical request, append the
-   local row, and record the result.
+   local row, and record the result with its originating transport attempt, if known.
 6. The same signed bytes, if they still verify under the current registration,
    return the recorded result and do not append again. Expired or revoked
    requests are refused. Different bytes for the same logical request are
@@ -173,7 +177,7 @@ The result separates:
 | `transport` | `UNMEASURED` from `Receiver.receive`. Coura's own receipt is separate. |
 | `identity_check` | `VERIFIED` plus the bound principal, delegate, and key id. |
 | `policy_disposition` | `ACCEPTED` plus the bound policy revision. |
-| `execution` | `STORED` for a note, or `APPLIED` for a fixture append, plus `effect_id` and `request_id`. |
+| `execution` | `STORED` for a note, or `APPLIED` for a fixture append, with `effect_id`, `request_id`, and `origin_attempt_id`. |
 | `priority_request` | The sender's request, or null when omitted. |
 | `priority_assessment` | The receiver's own assessment. Null means not assessed. |
 
