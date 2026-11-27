@@ -22,7 +22,7 @@ DEFAULT_SEND_RATE = 30
 DEFAULT_RATE_WINDOW = 60
 MAX_RATE_SENDERS = 256
 SERVER_NAME = "coura-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.1.1"
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:

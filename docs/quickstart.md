@@ -58,6 +58,8 @@ a code.
 
 ## Pair a second device
 
+Update Coura on both devices before pairing.
+
 Pairing sends addresses and public keys through the cross-machine adapter. It
 does not send a secret key. Both people confirm before either device trusts
 the other. The code works once and then expires.
