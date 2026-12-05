@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: petronushowcore-mx/meta-coura
-          ref: abea731049effa03732f2fa945489b499f10f297
+          ref: fc1b2f522a27856abcceb6550c7b86f1701be42a
           path: _meta_coura_reference
           persist-credentials: false
       - uses: actions/setup-python@v5

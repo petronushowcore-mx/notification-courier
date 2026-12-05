@@ -22,7 +22,7 @@
     {
       "path": ".github/workflows/offline.yml",
       "bytes": 2593,
-      "sha256": "710dd50543d4731b4f3fe7d7f9785e3d1b69e5cabad1159d4e3db75ae01724b4"
+      "sha256": "182f3157383f30d86b15a2f44655985f1222f6d0e07833796f15abb02ef56b87"
     },
     {
       "path": ".gitignore",
@@ -72,7 +72,7 @@
     {
       "path": "build_coura_pyz.py",
       "bytes": 2288,
-      "sha256": "cd41e3dd0c313c7fa6423f33a204aa1fbf49d2732775183cb61a5364259491e7"
+      "sha256": "1312644aa353b089d588ca49493c62ed0c2ed775fc5302f73a4e2215eda24b14"
     },
     {
       "path": "coura_mcp.py",
@@ -107,7 +107,7 @@
     {
       "path": "docs/quickstart.md",
       "bytes": 5610,
-      "sha256": "70d0bc71edfe90f9072616335d1249d5a601857c30f401d6cb4710d7d0bc733e"
+      "sha256": "e8e9d1527914d89a99f32b71ab75114cb7c393477ab87057cec46dbeaec87a3d"
     },
     {
       "path": "docs/remote.md",

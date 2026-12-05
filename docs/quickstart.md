@@ -19,7 +19,7 @@ This standard build contains Coura's modules and works with standard Python.
 
 For MCP importers that need the Meta-Coura verification module in the archive,
 supply a local copy of `meta_coura.py` from the pinned Meta-Coura revision
-`abea731049effa03732f2fa945489b499f10f297`:
+`fc1b2f522a27856abcceb6550c7b86f1701be42a`:
 
 ```sh
 python3 build_coura_pyz.py coura-with-meta.pyz --meta-source ../meta-coura/meta_coura.py
@@ -28,7 +28,7 @@ python3 build_coura_pyz.py coura-with-meta.pyz --meta-source ../meta-coura/meta_
 The builder checks the input's SHA-256 and copies the exact bytes. Signature
 verification also requires `cryptography` in the adapter's Python and a
 configured store. Use the separate Meta-Coura CLI to run a delegation receiver.
-[Meta-Coura](https://github.com/petronushowcore-mx/meta-coura/tree/abea731049effa03732f2fa945489b499f10f297)
+[Meta-Coura](https://github.com/petronushowcore-mx/meta-coura/tree/fc1b2f522a27856abcceb6550c7b86f1701be42a)
 
 ## First run on a computer
 

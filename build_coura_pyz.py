@@ -10,8 +10,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-# Meta-Coura abea731049effa03732f2fa945489b499f10f297.
-META_SOURCE_SHA256 = "0e86361db4e1777c80a26d9886b2c192163750a215f4e1b8163add4f5c98a3ea"
+# Meta-Coura fc1b2f522a27856abcceb6550c7b86f1701be42a.
+META_SOURCE_SHA256 = "8e4247313a68b98b45826a817f96f114567de7721f63fc6eb981c39c4d739a88"
 MODULES = (
     "coura_mcp.py",
     "coura_pair.py",
