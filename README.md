@@ -149,12 +149,11 @@ python3 tests/check_mcp.py
 The checks use local files, synthetic transports and child processes. They do not
 certify an installed agent application, host wake or recipient reading.
 
-## Meta-Coura
+## Coura family
 
-The standalone Meta-Coura repository provides its receiver, setup, examples,
-and checks. Install it separately to enable signed delegation. MCP signature
-verification uses Meta-Coura when its module is available and a receiver store
-is configured. [Meta-Coura](https://github.com/petronushowcore-mx/meta-coura)
+- [Meta-Coura](https://github.com/petronushowcore-mx/meta-coura) provides signed delegation. Install it separately for MCP signature verification with a configured receiver store.
+- [Coura Chick](https://github.com/petronushowcore-mx/coura-chick) gives agents local inbox reminders.
+- [Coura Zanuda](https://github.com/petronushowcore-mx/coura-zanuda) publishes and delivers per-chat capsules.
 
 ## MCP
 

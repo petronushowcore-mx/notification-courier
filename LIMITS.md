@@ -197,7 +197,7 @@ Native Windows operation, including concurrent appends, is not guaranteed.
 
 | Status | What it establishes |
 |---|---|
-| STORED | A local inbox append completed (with an empty ring marker for the Claude inbox), or a configured adapter acknowledged storage for this address/attempt. |
+| STORED | A local inbox append completed, or a configured adapter acknowledged storage for this address and attempt. Built-in inboxes report the ring separately as `RING_UPDATED` or `RING_UNCONFIRMED`. |
 | RESERVED | A durable hold was written before supplied-code entry; the callback may not have run. |
 | REQUESTED | The transport callback recorded its reservation; it does not prove dispatch. |
 | QUEUED | A Codex-compatible command acknowledged an item, or a configured adapter acknowledged queuing for the exact address/attempt. |

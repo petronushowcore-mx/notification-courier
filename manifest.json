@@ -41,13 +41,13 @@
     },
     {
       "path": "LIMITS.md",
-      "bytes": 28130,
-      "sha256": "0af6a4d1b399eaff2a1c3140731aa676b66b18a536990cfefeb5f74d4a044a32"
+      "bytes": 28170,
+      "sha256": "a510066500feac5ffaf2e09c284f1c7a202722dff4d85d8486970de1dc6ecf3a"
     },
     {
       "path": "README.md",
-      "bytes": 7711,
-      "sha256": "e1649fe393cd9dac95ed1bd4a2a7f337cd3933d246474242c41e77df42b9e37a"
+      "bytes": 7796,
+      "sha256": "6484c459f9ef784c45918430f9665ff83ca07ecf7e6f7f9d02174fa9b0a96b8b"
     },
     {
       "path": "REPOSITORY-PACKAGE.md",
@@ -77,7 +77,7 @@
     {
       "path": "coura_mcp.py",
       "bytes": 25743,
-      "sha256": "18898735f66b14cbdae89a1b9f83de3b4ddc54b6b63232008e7fde59765040db"
+      "sha256": "8a1459921430557a40575bd484d650074d0455fce58720789586f9e68f71193f"
     },
     {
       "path": "coura_pair.py",
@@ -157,7 +157,7 @@
     {
       "path": "pyproject.toml",
       "bytes": 632,
-      "sha256": "dba0b9c8aa504018297847b3affb4dccb61f24f5eda8343b249ee9302b4a9de7"
+      "sha256": "a95cb79cd399b2b552a6112d293952bd8f76f18f1a1edf14e00c559f9cb483b9"
     },
     {
       "path": "tests/break_doctor.py",
