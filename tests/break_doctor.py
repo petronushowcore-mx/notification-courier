@@ -16,6 +16,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 NO_QUEUE = "test_doctor_builtin_codex_no_queue"
+FILE_MAILBOX = "test_doctor_builtin_codex_file_mailbox"
 NO_BINARY = "test_doctor_builtin_codex_missing_binary"
 NO_EXEC = "test_doctor_builtin_codex_no_execution"
 CONFLICT = "test_doctor_builtin_claude_conflict"
@@ -27,6 +28,9 @@ GENERIC = "test_doctor_builtin_generic_unchanged"
 MUTATIONS = (
     ("codex-omitted", "coura_ux.py", '    if aliases["codex"]:\n',
      '    if False and aliases["codex"]:\n', NO_QUEUE, False),
+    ("file-mailbox-treated-as-native", "coura_ux.py",
+     "if not instance.owns_mailbox(instance.recipients[alias])]",
+     "if True]", FILE_MAILBOX, False),
     ("binary-absence-ignored", "courier.py",
      "    binary = _first_executable(command)\n    if not binary:\n",
      "    binary = _first_executable(command)\n    if False and not binary:\n", NO_BINARY, False),
@@ -58,7 +62,7 @@ MUTATIONS = (
      "    notes = []\n    problems = []\n", None, True),
     ("same-site-reach", "coura_ux.py", "    problems = []\n    notes = []\n",
      '    problems = [_problem("FIXTURE", "unexpected problem", "fixture")]\n    notes = []\n',
-     NO_EXEC, False),
+     FILE_MAILBOX, False),
 )
 
 
@@ -128,7 +132,7 @@ def main(argv=None):
                 if match:
                     records.append(match.group(1))
             item["completed_markers"] = records
-            if records != [NO_QUEUE, NO_BINARY, NO_EXEC, CONFLICT, EXACT, NO_WRITES, GENERIC]:
+            if records != [NO_QUEUE, FILE_MAILBOX, NO_BINARY, NO_EXEC, CONFLICT, EXACT, NO_WRITES, GENERIC]:
                 raise ValueError("INCOMPLETE_FOCUS: missing, duplicate or out-of-order marker")
             passed = done.returncode == 0 and red is None if survive else (
                 done.returncode != 0 and red == expected)

@@ -29,6 +29,7 @@ jobs:
         shell: bash
         run: |
           python tests/check_offline.py
+          python tests/check_unloaded_resume.py
           python tests/check_configured.py --mutations
           python tests/check_adopt.py
           python tests/check_observer.py
@@ -42,3 +43,32 @@ jobs:
           python tests/break_observer_queue.py --out .queue-mutations
           python tests/check_state_boundaries.py
           python tests/break_state_boundaries.py --out .state-mutations
+
+  optional-meta:
+    name: Optional Meta-Coura / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      COURA_TEST_META_SOURCE: ${{ github.workspace }}/_meta_coura_reference/meta_coura.py
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: petronushowcore-mx/meta-coura
+          ref: abea731049effa03732f2fa945489b499f10f297
+          path: _meta_coura_reference
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Pinned archive and signed MCP
+        shell: bash
+        run: |
+          python -m pip install cryptography
+          python -B -c 'from runpy import run_path; run_path("tests/check_ux.py")["test_pyz_build_with_pinned_meta_source"]()'
+          python -B tests/check_mcp.py McpTests.test_optional_meta_verifies_signed_inbox_in_source_and_pyz

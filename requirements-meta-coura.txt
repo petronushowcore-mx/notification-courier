@@ -1,3 +1,0 @@
-# Optional dependency for Meta-Coura. Base Coura does not import it.
-# No version is pinned. This file does not publish a package.
-cryptography

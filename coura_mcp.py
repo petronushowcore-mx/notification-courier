@@ -291,7 +291,7 @@ class Adapter:
         rows = _rows_for_key(self.courier, target, key)
         if not rows:
             return None
-        # Match Courier.held_outcome. A not-started refusal is not held, so the
+        # Match courier.held_outcome. A not-started refusal is not held, so the
         # same payload can be sent. A newer in-flight attempt wins over an
         # older terminal row.
         row = courier.held_outcome(rows, target, key)
@@ -340,8 +340,11 @@ class Adapter:
                 "messages": messages,
             })
             if rows:
-                reader.save_cursor(paths["identity"], json.dumps(identity))
-                reader.save_cursor(paths["offset"], str(end))
+                if reader is self.courier.inbox:
+                    reader.save_cursor(paths["offset"], json.dumps(identity))
+                else:
+                    reader.save_cursor(paths["identity"], json.dumps(identity))
+                    reader.save_cursor(paths["offset"], str(end))
             return result
 
     def _message(self, target, row, journal):

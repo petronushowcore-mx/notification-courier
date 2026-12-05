@@ -142,7 +142,7 @@ def terminal(state, key):
 
 
 def test_core_does_not_import_the_adapter():
-    for name in ("courier.py", "observer.py", "meta_coura.py", "coura_mcp.py"):
+    for name in ("courier.py", "observer.py", "coura_mcp.py"):
         text = (ROOT / name).read_text(encoding="utf-8")
         if "coura_remote" in text:
             raise AssertionError("%s imports the remote adapter" % name)

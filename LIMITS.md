@@ -76,7 +76,23 @@ can leave RESERVED or REQUESTED with no later receipt. A crash after the local a
 ring creation can leave an unread letter even though delivery is unknown. The ring is only
 an empty marker file for an external host; `show` and `watch` do not read it. The standalone
 watcher checks unread content and can still discover it. A Claude hook consumer's behaviour
-depends on its host integration.
+depends on its host integration. For built-in inbox delivery and operator resume,
+`.ring` must be a regular file. A missing marker can be created. A non-file path
+or a failed update is reported as `RING_UNCONFIRMED`. A `STORED` letter stays
+available when the ring update fails. A ring update does not establish a native
+wake or show that the recipient saw the letter.
+
+`inbox-read` returns a bounded prefix with exact letter IDs without advancing
+the cursor. `inbox-ack` accepts exact IDs of the unread prefix. Both refuse an
+incomplete trailing record they encounter. Mail that arrives after the
+acknowledged prefix remains unread. `inbox-pause` holds the exact unread letter
+until an operator resumes it. Local resume updates the ring and keeps the
+letter available for acknowledgement. Native signalling of a resumed
+mechanical stage requires its matching stored receipt, recipient and current
+resume offer. The optional unloaded-thread route requires fresh confirmation
+for the same recipient and host before process creation. An unknown prior
+attempt remains held. A native queue acknowledgement alone leaves display
+and reading unconfirmed.
 
 Use one local consumer for each inbox. A crash or cursor-write error after output is
 flushed can show a letter again. Saving the offset does not prove host admission. The

@@ -5,6 +5,7 @@ import contextvars
 import io
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -48,10 +49,20 @@ def payloads(state, client, identity):
 
 
 class Pipe:
-    def __init__(self, config, extra=()):
+    def __init__(self, config, extra=(), *, module_paths=(), stdlib_only=False):
+        argv = [sys.executable, "-B"]
+        options = {}
+        if stdlib_only:
+            argv.append("-S")
+        if module_paths:
+            env = dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, module_paths)))
+            options = {"cwd": Path(config).parent, "env": env}
+            argv.extend(("-m", "coura_mcp"))
+        else:
+            argv.append(str(ADAPTER))
         self.proc = subprocess.Popen(
-            [sys.executable, "-B", str(ADAPTER), "--config", str(config), *extra],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            [*argv, "--config", str(config), *extra],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
         self.next_id = 0
 
     def request(self, method, params=None):
@@ -222,67 +233,83 @@ class McpTests(unittest.TestCase):
             finally:
                 pipe.close()
 
-    def test_inbox_marks_unsigned_untrusted_and_verified_signatures(self):
+    def test_base_inbox_preserves_untrusted_text_and_carriers(self):
+        sys.path.insert(0, str(ROOT))
+        from courier import Courier
+
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
-            state = directory / "state"
-            config = write_config(directory, state)
+            config = write_config(directory, directory / "state")
             store = directory / "store.sqlite"
+            store.touch()
             token = "UNSIGNED-BODY-TOKEN"
-            signed_token = "SIGNED-BODY-TOKEN"
-            pipe = Pipe(config, ("--meta-store", str(store)))
+            carrier = b'{"body":"synthetic","signature":"synthetic"}'
+            pipe = Pipe(config, ("--meta-store", str(store)), module_paths=(ROOT,), stdlib_only=True)
             try:
                 pipe.start()
-                listed = json.dumps(pipe.request("tools/list")["result"])
-                self.assertNotIn(token, listed)
-                self.assertNotIn(signed_token, listed)
+                self.assertNotIn(token, json.dumps(pipe.request("tools/list")["result"]))
                 sent = pipe.call("send", {
                     "recipient": "beta", "key": "plain", "sender": "alpha", "note": token,
                 })
                 self.assertEqual(sent["result"]["structuredContent"]["status"], "STORED")
-                carrier = _signed_carrier(store, signed_token)
-                if carrier is None:
-                    inbox = pipe.call("read_inbox", {"recipient": "beta"})
-                    message = inbox["result"]["structuredContent"]["messages"][0]
-                    self.assertEqual(message["body"], "Check plain from alpha. " + token)
-                    self.assertEqual(message["provenance"]["sender"], "alpha")
-                    self.assertEqual(message["provenance"]["transport"], "worker")
-                    self.assertEqual(message["provenance"]["trust"], "untrusted")
-                    self.assertEqual(message["provenance"]["meta_coura"]["signature"], "not_a_carrier")
-                    described = json.dumps(pipe.request("tools/list")["result"])
-                    self.assertNotIn(token, described)
-                    print("UNRUN verified-signed inbox provenance: Meta-Coura verification was not available")
-                    return
-                sys.path.insert(0, str(ROOT))
-                import courier
-                instance = courier.Courier.from_config(config)
-                stored = instance.send_data("beta", "signed-key", carrier)
-                self.assertEqual(stored.status, "STORED")
+                self.assertEqual(Courier.from_config(config).send_data("beta", "signed-key", carrier).status,
+                                 "STORED")
                 inbox = pipe.call("read_inbox", {"recipient": "beta"})
-                messages = inbox["result"]["structuredContent"]["messages"]
-                self.assertEqual(len(messages), 2)
-                unsigned = messages[0]
-                verified = messages[1]
+                unsigned, candidate = inbox["result"]["structuredContent"]["messages"]
                 self.assertEqual(unsigned["body"], "Check plain from alpha. " + token)
                 self.assertEqual(unsigned["provenance"]["sender"], "alpha")
                 self.assertEqual(unsigned["provenance"]["transport"], "worker")
                 self.assertEqual(unsigned["provenance"]["trust"], "untrusted")
                 self.assertEqual(unsigned["provenance"]["meta_coura"]["signature"], "not_a_carrier")
-                self.assertEqual(verified["body"].encode("utf-8"), carrier)
-                inner = base64.b64decode(json.loads(verified["body"])["body"])
-                self.assertIn(signed_token.encode("ascii"), inner)
-                self.assertEqual(verified["provenance"]["trust"], "signature_verified")
-                self.assertEqual(verified["provenance"]["meta_coura"]["signature"], "verified")
-                self.assertNotIn("authentic", json.dumps(verified).lower())
-                self.assertIsNone(verified["provenance"]["sender"])
-                described = json.dumps(pipe.request("tools/list")["result"])
-                self.assertNotIn(token, described)
-                self.assertNotIn(signed_token, described)
-                import meta_coura
-                receiver = meta_coura.Receiver(store, {"kind": "worker", "id": "beta"}, ())
-                self.assertEqual(receiver.effects(), [])
+                self.assertEqual(candidate["body"].encode("utf-8"), carrier)
+                self.assertEqual(candidate["provenance"]["trust"], "untrusted")
+                proof = candidate["provenance"]["meta_coura"]
+                self.assertEqual(proof["signature"], "unverified")
+                self.assertIn("could not be imported", proof["detail"])
+                self.assertNotIn(token, json.dumps(pipe.request("tools/list")["result"]))
             finally:
                 pipe.close()
+
+    @unittest.skipUnless(os.environ.get("COURA_TEST_META_SOURCE"), "canonical Meta-Coura source not selected")
+    def test_optional_meta_verifies_signed_inbox_in_source_and_pyz(self):
+        sys.path.insert(0, str(ROOT))
+        from build_coura_pyz import build
+        from courier import Courier
+
+        meta_source = Path(os.environ["COURA_TEST_META_SOURCE"]).resolve()
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            archive = build(directory / "coura.pyz", meta_source=meta_source)
+            with patch.object(sys, "path", [str(meta_source.parent), *sys.path]):
+                import meta_coura
+            self.assertEqual(Path(meta_coura.__file__).resolve(), meta_source)
+            store = directory / "store.sqlite"
+            signed_token = "SIGNED-BODY-TOKEN"
+            carrier = _signed_carrier(meta_coura, store, signed_token)
+            for label, paths in (("source", (ROOT, meta_source.parent)), ("pyz", (archive,))):
+                with self.subTest(entry=label):
+                    config_dir = directory / label
+                    config_dir.mkdir()
+                    config = write_config(config_dir, config_dir / "state")
+                    pipe = Pipe(config, ("--meta-store", str(store)), module_paths=paths)
+                    try:
+                        pipe.start()
+                        self.assertEqual(Courier.from_config(config).send_data("beta", "signed-key", carrier).status,
+                                         "STORED")
+                        inbox = pipe.call("read_inbox", {"recipient": "beta"})
+                        verified, = inbox["result"]["structuredContent"]["messages"]
+                        self.assertEqual(verified["body"].encode("utf-8"), carrier)
+                        inner = base64.b64decode(json.loads(verified["body"])["body"])
+                        self.assertIn(signed_token.encode("ascii"), inner)
+                        self.assertEqual(verified["provenance"]["trust"], "signature_verified")
+                        self.assertEqual(verified["provenance"]["meta_coura"]["signature"], "verified")
+                        self.assertNotIn("authentic", json.dumps(verified).lower())
+                        self.assertIsNone(verified["provenance"]["sender"])
+                        self.assertNotIn(signed_token, json.dumps(pipe.request("tools/list")["result"]))
+                    finally:
+                        pipe.close()
+            receiver = meta_coura.Receiver(store, {"kind": "worker", "id": "beta"}, ())
+            self.assertEqual(receiver.effects(), [])
 
     def test_size_and_rate_limits_refuse_without_truncation(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -664,14 +691,7 @@ class McpTests(unittest.TestCase):
 
 
 
-def _signed_carrier(store, text):
-    try:
-        sys.path.insert(0, str(ROOT))
-        import meta_coura
-        meta_coura.primitive()
-    except Exception as error:
-        print("UNRUN verified-signed inbox provenance: %s" % type(error).__name__)
-        return None
+def _signed_carrier(meta_coura, store, text):
     private, public = meta_coura.generate_keypair()
     now = int(time.time())
     receiver = meta_coura.Receiver(store, {"kind": "worker", "id": "beta"}, ())

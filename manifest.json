@@ -8,9 +8,9 @@
     "Optional user-configured stdin/JSON receiver",
     "Optional user-configured queue executable",
     "Optional user-supplied authorised urgent adapter",
-    "Optional Meta-Coura: cryptography for Ed25519, unpinned, not required by base Coura",
+    "Optional external Meta-Coura and cryptography for MCP signature verification",
     "Optional remote adapter: OpenSSH client for the SSH form, not required by base Coura",
-    "Optional usability archive: coura.pyz built by build_coura_pyz.py, standard library only",
+    "Standard-library base archive: coura.pyz; optional pinned Meta-Coura source with --meta-source",
     "Optional observer: sqlite3 from the Python standard library"
   ],
   "files": [
@@ -21,13 +21,43 @@
     },
     {
       "path": ".github/workflows/offline.yml",
-      "bytes": 1483,
-      "sha256": "ddda4c7714d529c93d0f3d75701ce3f4f8f99900d81bffd75959ca4497bd1a85"
+      "bytes": 2593,
+      "sha256": "710dd50543d4731b4f3fe7d7f9785e3d1b69e5cabad1159d4e3db75ae01724b4"
     },
     {
       "path": ".gitignore",
       "bytes": 64,
       "sha256": "532b93e56562d436a232998d628b5606640286f5fd09ab17cb7345142d71a87f"
+    },
+    {
+      "path": "INTEGRATION.md",
+      "bytes": 24081,
+      "sha256": "86e912718511977405e8ebfceb49d3b7d3cb2671b71a993be04abf20d4dc9e8f"
+    },
+    {
+      "path": "LICENSE",
+      "bytes": 1061,
+      "sha256": "509f2c4068e339d5782ea8c7a968bb16a289348053343a9f5d14c0550703412c"
+    },
+    {
+      "path": "LIMITS.md",
+      "bytes": 28130,
+      "sha256": "0af6a4d1b399eaff2a1c3140731aa676b66b18a536990cfefeb5f74d4a044a32"
+    },
+    {
+      "path": "README.md",
+      "bytes": 7711,
+      "sha256": "e1649fe393cd9dac95ed1bd4a2a7f337cd3933d246474242c41e77df42b9e37a"
+    },
+    {
+      "path": "REPOSITORY-PACKAGE.md",
+      "bytes": 4613,
+      "sha256": "62826dda5160fe3345b8b3e7ab2c7ab90ae0e924fe5a98db2f8e5ad6e8711382"
+    },
+    {
+      "path": "SECURITY.md",
+      "bytes": 5935,
+      "sha256": "beb8e05f9975ce2848b6910c1aedf267a34bc223b81e83a9952f5a33573e1884"
     },
     {
       "path": "assets/coura.gif",
@@ -41,13 +71,13 @@
     },
     {
       "path": "build_coura_pyz.py",
-      "bytes": 1630,
-      "sha256": "87dd992cc7c97695016976f5cbdb2a442c08fdd16f8e7faa92f32ed6980d619f"
+      "bytes": 2288,
+      "sha256": "cd41e3dd0c313c7fa6423f33a204aa1fbf49d2732775183cb61a5364259491e7"
     },
     {
       "path": "coura_mcp.py",
-      "bytes": 25586,
-      "sha256": "20f159e58ccf5effe1074ef4c0515c3d203e59090e0ad91c55f7318b37746be8"
+      "bytes": 25743,
+      "sha256": "18898735f66b14cbdae89a1b9f83de3b4ddc54b6b63232008e7fde59765040db"
     },
     {
       "path": "coura_pair.py",
@@ -61,28 +91,23 @@
     },
     {
       "path": "coura_ux.py",
-      "bytes": 31307,
-      "sha256": "7a3fcf238cec422e0dbfe650bb0052aab44ac87692c37405b3cff1915a6fa424"
+      "bytes": 31576,
+      "sha256": "8647710693fef9bacc67a5bdd2ce20d4440b1c292102ad59ca2d39c50e44cbfc"
     },
     {
       "path": "courier.py",
-      "bytes": 102302,
-      "sha256": "5b351f47a881d25ece662a7a5d6435824387eb68557311cc43dfe12ef449e677"
+      "bytes": 149510,
+      "sha256": "191a1e46af7a6e77ac000df848621ee2fb672bbdaa43147202b442d1fa1245ab"
     },
     {
       "path": "docs/mcp.md",
-      "bytes": 5078,
-      "sha256": "41de1f582017dbb79a81a4cf92914bc73f2de352c8b0af24903827bd88448b8e"
-    },
-    {
-      "path": "docs/meta-coura.md",
-      "bytes": 17265,
-      "sha256": "30c6ac077773399619ac916fe4ffc2f6c8d6bf18bb83211dbfe35eb7253e389d"
+      "bytes": 5837,
+      "sha256": "990dec3abe30c3eb0f3c6446debd52f5d9852e25fec890c42b8b0aef7bf903f3"
     },
     {
       "path": "docs/quickstart.md",
-      "bytes": 4849,
-      "sha256": "b4a8923042adea42cf0b02253c6c8579d14af8945e48c9486be6339d4550e05c"
+      "bytes": 5610,
+      "sha256": "70d0bc71edfe90f9072616335d1249d5a601857c30f401d6cb4710d7d0bc733e"
     },
     {
       "path": "docs/remote.md",
@@ -115,16 +140,6 @@
       "sha256": "4274d24dbba2a6529aa12d9bbd3ebf4e6d979b4b8c54ac946fb2e3c969dd540b"
     },
     {
-      "path": "examples/meta-coura-courier.json",
-      "bytes": 458,
-      "sha256": "c4bcda2429568e0107e94a55f8af1f820cb78f993fd19e19ffe738ee3184cf14"
-    },
-    {
-      "path": "examples/meta-coura-registration.json",
-      "bytes": 415,
-      "sha256": "dde142e28608e0070ac5262431c532f7a78306630fd2a50ba94a236b366cab0e"
-    },
-    {
       "path": "examples/read-inbox.py",
       "bytes": 687,
       "sha256": "1746c399280d5c993ea799a7c7dc2463d9ec6f334729f5d212aad3ac972a14ff"
@@ -135,26 +150,6 @@
       "sha256": "8c8386e8ea2efedb1d4ac1635af592f89bb48b46880342963825e779981c8372"
     },
     {
-      "path": "INTEGRATION.md",
-      "bytes": 24017,
-      "sha256": "e17487cba2dfcb9cc2a588035c1eaec82d634fbb4170e17c89648231d1458a1b"
-    },
-    {
-      "path": "LICENSE",
-      "bytes": 1061,
-      "sha256": "509f2c4068e339d5782ea8c7a968bb16a289348053343a9f5d14c0550703412c"
-    },
-    {
-      "path": "LIMITS.md",
-      "bytes": 27015,
-      "sha256": "44c16046d30bad8d90de108db7850746e4121f6426b8519456a79122d6c765d9"
-    },
-    {
-      "path": "meta_coura.py",
-      "bytes": 53891,
-      "sha256": "43d7e637c6220ed7c600068ee8e144481d639cac5db4524bea70320e9407a519"
-    },
-    {
       "path": "observer.py",
       "bytes": 39455,
       "sha256": "a145051dcef8ab46bd46d2f5379881ebadf57b1571bf1ed76aad49622b5e3a6e"
@@ -162,32 +157,12 @@
     {
       "path": "pyproject.toml",
       "bytes": 632,
-      "sha256": "3c0dde38d72ad6be40b439e040e4ed3a7aadd678e41ed9f39ecc26804b884eab"
-    },
-    {
-      "path": "README.md",
-      "bytes": 7628,
-      "sha256": "cf447b4bf669214bcc962346ce51ab04f491a3a9431ccf28f46f7eb0d6a41731"
-    },
-    {
-      "path": "REPOSITORY-PACKAGE.md",
-      "bytes": 4766,
-      "sha256": "1db619bce1849719075b6bf9bb3981e9b796d5a5d13d2949e841cf5b2cb30a2c"
-    },
-    {
-      "path": "requirements-meta-coura.txt",
-      "bytes": 144,
-      "sha256": "ea193efb4c331a4ffede729d12d21df75e3ebdfa6ebfe440977f92dc9305f943"
-    },
-    {
-      "path": "SECURITY.md",
-      "bytes": 5935,
-      "sha256": "beb8e05f9975ce2848b6910c1aedf267a34bc223b81e83a9952f5a33573e1884"
+      "sha256": "dba0b9c8aa504018297847b3affb4dccb61f24f5eda8343b249ee9302b4a9de7"
     },
     {
       "path": "tests/break_doctor.py",
-      "bytes": 7895,
-      "sha256": "78f79e18a162fc24f9a0e63f886fe9ec86201414e11677a586bb7f1f11fe0d9b"
+      "bytes": 8129,
+      "sha256": "453a850490c6ec0df09b2237ab268c351afb80ff12af6c1b64bdff0252a3744f"
     },
     {
       "path": "tests/break_observer_lens.py",
@@ -216,13 +191,8 @@
     },
     {
       "path": "tests/check_mcp.py",
-      "bytes": 34545,
-      "sha256": "de3f75c4705f37e7ea9db43cdc6545a5d537f60eef08d8f1bec8899be2f00d5d"
-    },
-    {
-      "path": "tests/check_meta_coura.py",
-      "bytes": 63461,
-      "sha256": "3d109444fb7c202db58dc934492e2887e0a5b31a9af43c65b8d7cc6b408f3f40"
+      "bytes": 35722,
+      "sha256": "360a06e910bbed833634f81a495db43cdd66ca085f1e1380bc1679d63a64eccc"
     },
     {
       "path": "tests/check_observer.py",
@@ -241,13 +211,13 @@
     },
     {
       "path": "tests/check_offline.py",
-      "bytes": 117090,
-      "sha256": "1c9f67dc2645efa52c58dd19012d143b4878357c6722499b6b6d0714035d9d41"
+      "bytes": 117063,
+      "sha256": "c19ea3fe6a6c2f822dcbf0d143200cf7b5c63306dec96a9f0841bc5d80c44f38"
     },
     {
       "path": "tests/check_remote.py",
-      "bytes": 37660,
-      "sha256": "351f400c11ddfde2e38e021ac701b8cd699ad14bb36dbdc26ff574d5ad47fddf"
+      "bytes": 37643,
+      "sha256": "6c2846298813cd572e3385cd9a4cfab3e92cab060772cfa72046f6d022dd3c4b"
     },
     {
       "path": "tests/check_state_boundaries.py",
@@ -255,9 +225,14 @@
       "sha256": "cbf81971b18503804e5c7cd369538f6e3f4c46eb4f8359a1c78f5c72dd55e860"
     },
     {
+      "path": "tests/check_unloaded_resume.py",
+      "bytes": 6219,
+      "sha256": "cf7778da08a3e317f5705e376e199851bbf56558cb4fa00a08f750a05c4eec51"
+    },
+    {
       "path": "tests/check_ux.py",
-      "bytes": 67518,
-      "sha256": "889efbbbc8e8beb9a771ce75773fce549eb8e5ccf973b6b64f985b0d4bb40134"
+      "bytes": 70283,
+      "sha256": "d2d22d03824f167040d2654a6547001287a5b352218a47fd67fa44e95a5f3e91"
     },
     {
       "path": "tests/check_v5_regressions.py",

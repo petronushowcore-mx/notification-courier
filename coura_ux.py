@@ -36,6 +36,7 @@ EXPLAIN = {
         "check the delivery receipt separately."
     ),
     "RECEIPT_OUTPUT_FAILED": "Printing the receipt failed. Check the attached delivery receipt and the journal before retrying. This code does not prove delivery or a saved final receipt.",
+    "INBOX_OUTPUT_FAILED": "The inbox change was saved. Check the attached inbox receipt and read the inbox before retrying.",
     "MAIL_READY": "There is unread mail for that recipient.",
     "QUIET": "There is no unread mail yet.",
 }
@@ -217,6 +218,8 @@ def doctor_report(config, *, settings=None, user=False):
             "Give this user write access to %s" % state))
     aliases = {kind: [alias for alias, target in instance.recipients.items()
                       if target.client == kind] for kind in ("claude", "codex")}
+    aliases["codex"] = [alias for alias in aliases["codex"]
+                        if not instance.owns_mailbox(instance.recipients[alias])]
     route_checks = []
     if aliases["claude"]:
         context = argparse.Namespace(config=config_path, settings=settings, user=user)

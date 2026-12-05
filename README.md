@@ -151,15 +151,10 @@ certify an installed agent application, host wake or recipient reading.
 
 ## Meta-Coura
 
-Meta-Coura is optional. It verifies a receiver-registered Ed25519 delegate and
-applies at most one local fixture row. Install `cryptography` from
-`requirements-meta-coura.txt` (no version pin, no package publish) and read
-[docs/meta-coura.md](docs/meta-coura.md). Base Coura does not import it.
-
-```sh
-python meta_coura.py demo --workdir ./meta-demo
-python tests/check_meta_coura.py
-```
+The standalone Meta-Coura repository provides its receiver, setup, examples,
+and checks. Install it separately to enable signed delegation. MCP signature
+verification uses Meta-Coura when its module is available and a receiver store
+is configured. [Meta-Coura](https://github.com/petronushowcore-mx/meta-coura)
 
 ## MCP
 
@@ -181,7 +176,9 @@ in [docs/remote.md](docs/remote.md). Coura does not import this module.
 to an empty directory and run `python3 coura.pyz setup`. The short path for a
 computer, and the unmeasured Termux steps, are in
 [docs/quickstart.md](docs/quickstart.md). `doctor` and `status` print
-sentences. `send` still prints the same JSON.
+sentences. `send` still prints the same JSON. To include the pinned Meta-Coura
+module for optional MCP verification, use the `--meta-source` build option
+described in the [quickstart](docs/quickstart.md).
 
 MIT licensed. [Package contents](REPOSITORY-PACKAGE.md) ·
 [Transport integration](INTEGRATION.md) · [Security](SECURITY.md)

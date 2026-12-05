@@ -21,7 +21,7 @@ opaque bytes without a ring. Consumers show only complete unread records.
 | Optional urgent | User-supplied authenticated host adapter; no native IPC code included |
 | Idle chat wake | Host background-task completion and prompt-hook integration |
 | Optional observer | Local config only. No broker or model. Agenda may be offline. `observer.py` does not import Meta-Coura and does not authenticate events. |
-| Optional Meta-Coura | `cryptography` for Ed25519, named in `requirements-meta-coura.txt` with no version pin. Not imported by base Coura or by `observer.py`. Not a published package. |
+| Optional Meta-Coura | Separately configured Meta-Coura and its Ed25519 dependency for MCP signature verification. The standard archive omits this module. |
 
 Native Windows operation has portability limits described in LIMITS.md.
 
@@ -58,13 +58,11 @@ archive. That run does not measure Termux.
 No installed third-party agent application is required. Live registration
 inside Claude Code, Codex, or Cursor is not measured.
 
-Run `python3 tests/check_meta_coura.py` after installing the optional
-`cryptography` dependency. It checks the local delegation receiver, including
-signature, scope, one-use effects, the command transport, and the observer
-interaction for a `meta:<envelope_id>` send. It does not call a live agent or a
-model. The receiver design is described in
-[docs/meta-coura.md](docs/meta-coura.md). Example shapes are
-`examples/meta-coura-courier.json` and `examples/meta-coura-registration.json`.
+Meta-Coura's standalone repository contains the receiver, examples, and
+delegation checks. This repository's MCP checks cover Coura's unsigned
+behavior with standard Python and verify signed messages with the pinned
+Meta-Coura source and its Ed25519 dependency. See the [MCP guide](docs/mcp.md)
+and [Meta-Coura](https://github.com/petronushowcore-mx/meta-coura).
 The registration example is an operator worksheet. `receive` does not load it.
 Base Coura and `observer.py` do not import this module. Observer events stay
 provenance-unverified.

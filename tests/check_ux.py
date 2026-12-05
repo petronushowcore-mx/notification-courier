@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 
@@ -87,6 +88,46 @@ def test_pyz_build_is_reproducible():
             raise AssertionError("two builds of coura.pyz differed")
         if not first.read_bytes().startswith(b"#!/usr/bin/env python3\n"):
             raise AssertionError("pyz is missing the portable shebang")
+        with zipfile.ZipFile(first) as built:
+            if "meta_coura.py" in built.namelist():
+                raise AssertionError("base pyz bundled Meta-Coura")
+
+
+def test_pyz_rejects_mismatched_meta_source_before_writing():
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        target = build_coura_pyz.build(root / "coura.pyz")
+        before = target.read_bytes()
+        mismatched = root / "meta_coura.py"
+        mismatched.write_bytes(b"# different Meta-Coura source\n")
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "build_coura_pyz.py"), str(target),
+             "--meta-source", str(mismatched)],
+            capture_output=True, timeout=20)
+        if result.returncode != 2 or b"Meta-Coura source SHA-256 mismatch" not in result.stderr:
+            raise AssertionError(("META_SOURCE_PIN_REQUIRED", result.returncode, result.stderr))
+        if target.read_bytes() != before:
+            raise AssertionError("META_SOURCE_REFUSAL_PRESERVES_OUTPUT")
+
+
+def test_pyz_build_with_pinned_meta_source():
+    source = Path(os.environ["COURA_TEST_META_SOURCE"]).resolve()
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        relocated = root / "relocated.py"
+        exact_bytes = source.read_bytes()
+        relocated.write_bytes(exact_bytes)
+        first = root / "first.pyz"
+        subprocess.run(
+            [sys.executable, "-B", str(ROOT / "build_coura_pyz.py"), str(first),
+             "--meta-source", str(source)],
+            capture_output=True, timeout=20, check=True)
+        second = build_coura_pyz.build(root / "second.pyz", meta_source=relocated)
+        if first.read_bytes() != second.read_bytes():
+            raise AssertionError("PINNED_META_BUILD_IS_REPRODUCIBLE")
+        with zipfile.ZipFile(first) as built:
+            if built.read("meta_coura.py") != exact_bytes:
+                raise AssertionError("PINNED_META_MEMBER_MATCHES_SOURCE")
 
 
 def test_pyz_clean_dir_first_run():
@@ -874,6 +915,20 @@ def test_doctor_builtin_codex_no_queue():
                             "Route codex: route reviewer has no codex_queue_command")
 
 
+def test_doctor_builtin_codex_file_mailbox():
+    for _kind, program in _doctor_programs():
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config, state = _doctor_config(root, "codex")
+            body = json.loads(config.read_text(encoding="utf-8"))
+            body["codex_mailbox"] = True
+            config.write_text(json.dumps(body), encoding="utf-8")
+            done = _doctor_cli(program, config, root)
+            if (done.returncode != 0 or "ROUTE_NOT_READY" in done.stdout
+                    or done.stderr or list(state.iterdir())):
+                raise AssertionError(done.stdout + done.stderr)
+
+
 def test_doctor_builtin_codex_missing_binary():
     for _kind, program in _doctor_programs():
         with tempfile.TemporaryDirectory() as folder:
@@ -991,6 +1046,7 @@ def test_doctor_builtin_generic_unchanged():
 
 DOCTOR_TESTS = (
     test_doctor_builtin_codex_no_queue,
+    test_doctor_builtin_codex_file_mailbox,
     test_doctor_builtin_codex_missing_binary,
     test_doctor_builtin_codex_no_execution,
     test_doctor_builtin_claude_conflict,
@@ -1281,6 +1337,7 @@ def main():
         test_ed25519_matches_the_rfc_vector,
         test_qr_roundtrip_carries_the_code,
         test_pyz_build_is_reproducible,
+        test_pyz_rejects_mismatched_meta_source_before_writing,
         test_pyz_clean_dir_first_run,
         test_setup_refuses_to_overwrite,
         test_doctor_makes_no_changes,

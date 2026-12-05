@@ -85,9 +85,23 @@ journal, or null when the journal has no sender. `provenance.transport` is
 the configured transport kind. `provenance.trust` is `untrusted` unless a
 Meta-Coura signature was verified. Verification uses `meta_coura` against
 `--meta-store` and does not call `receive`, so it does not apply an effect.
-Unsigned text, a missing store, a missing `cryptography` install, or a
-signature that does not verify stays `untrusted`. A verified signature is
-not a transport receipt and not permission to act.
+For signature verification, configure `--meta-store` and make the separately
+installed Meta-Coura checkout available to the adapter's Python on its module
+search path. For example, with sibling Coura and Meta-Coura checkouts and
+Meta-Coura's dependencies installed, start the source adapter from Coura:
+
+```sh
+PYTHONPATH=../meta-coura python3 coura_mcp.py --config coura.json --meta-store receiver.sqlite
+```
+
+With PowerShell, set `$env:PYTHONPATH = '../meta-coura'` before the command.
+The standard PYZ omits Meta-Coura. The optional source-pinned build includes
+its module for archive imports and still uses the interpreter's Ed25519
+dependency. Unsigned text, missing verification inputs, and unverifiable
+signatures retain `untrusted`. Signature verification establishes the
+registered signer's identity within scope. See the
+[standalone setup](https://github.com/petronushowcore-mx/meta-coura) and
+[optional build](quickstart.md#build-the-one-file).
 
 The cursor is committed only after journal metadata, message bodies and the
 tool result have been prepared. A failure during that preparation leaves

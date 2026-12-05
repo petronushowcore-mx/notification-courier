@@ -442,9 +442,13 @@ def legacy_cursor(m, root):
 
 def cursor_pair(m, root):
     c=setup(m,root); t=c.resolve("writer"); paths=c.inbox.paths(t)
-    c.inbox(t,"first",lambda:None); c.inbox.show(t,out=io.StringIO())
-    identity=json.loads(paths["identity"].read_text());identity['offset']+=1
-    paths["identity"].write_text(json.dumps(identity))
+    c.inbox(t,"first",lambda:None)
+    with paths["jsonl"].open("rb") as stream:
+        stream.readline()
+        identity = c.inbox.fingerprint(stream, stream.tell())
+    paths["offset"].write_text(str(identity["offset"]), encoding="utf-8")
+    identity["offset"] += 1
+    paths["identity"].write_text(json.dumps(identity), encoding="utf-8")
     try: c.inbox.unread(t)
     except m.Refused: return
     require(False)
@@ -462,7 +466,8 @@ def child_start_boundary(m, root):
     c=setup(m,root)
     c.queue=m.CodexQueue([str(root/'missing-executable-384729.exe')])
     r=c.send("reviewer","not-started","demo")
-    require(r.status=='REFUSED' and 'not started' in r.detail)
+    # Dispatch status is independent of the OS language used in the diagnostic.
+    require(r.status=='REFUSED')
     c.queue=m.CodexQueue(['example'],runner=exact)
     require(c.send("reviewer","not-started","demo").status=='QUEUED')
     observed=[]
@@ -700,7 +705,7 @@ def _long_consumed(m,root):
     c=setup(m,root);target=c.resolve('writer');paths=c.inbox.paths(target)
     for n in range(2):c.inbox(target,str(n)+'x'*3000,lambda:None)
     require(c.inbox.show(target,out=io.StringIO())==2)
-    require(int(paths['offset'].read_text())>4096)
+    require(json.loads(paths['offset'].read_text())['offset']>4096)
     return c,target,paths
 
 def truncated_saved_cursor(m,root):
@@ -839,7 +844,7 @@ def incomplete_tail_blocks_append(m,root):
     require(p['jsonl'].read_bytes()==saved==before+fragment)
     out=io.StringIO();require(c.inbox.show(t,out=out)==1)
     require('complete' in json.loads(out.getvalue())['hookSpecificOutput']['additionalContext'])
-    require(int(p['offset'].read_text())==len(before) and c.inbox.show(t,out=io.StringIO())==0)
+    require(json.loads(p['offset'].read_text())['offset']==len(before) and c.inbox.show(t,out=io.StringIO())==0)
     require(p['jsonl'].read_bytes()==saved)
 
 def _untrusted_not_started(m,root,kind,restore=False):
@@ -1317,10 +1322,10 @@ REGRESSIONS = [
     ("resolver loses client identity", "        if len(hits) != 1:\n            raise Refused(\"Address is missing or ambiguous\")\n        return hits.pop()", "        if len(hits) != 1:\n            raise Refused(\"Address is missing or ambiguous\")\n        return Address(\"claude\", hits.pop().identity)", "REGISTRY_RESOLVES_CLIENT_ID"),
     ("ambiguous address accepted", "        if len(hits) != 1:\n            raise Refused(\"Address is missing or ambiguous\")\n        return hits.pop()", "        if not hits:\n            raise Refused(\"Address is missing or ambiguous\")\n        return hits.pop()", "AMBIGUOUS_PREFIX_REFUSED"),
     ('notice newline rewritten', '(" " + note if note else "")', '(" " + note.replace("\\n", " ") if note else "")', 'MESSAGE_IS_LITERAL_DATA'),
-    ('partial inbox record decoded', 'if not raw or not raw.endswith(b"\\n"):', 'if not raw:', 'PARTIAL_RECORD_WAITS'),
+    ('partial inbox record decoded', '                    if not raw.endswith(b"\\n"):\n                        if identify:\n                            raise Refused("Incomplete inbox record")\n                        break', '                    if not raw.endswith(b"\\n"):\n                        if identify:\n                            raise Refused("Incomplete inbox record")\n                        pass', 'PARTIAL_RECORD_WAITS'),
     ('shown offset not committed', 'os.replace(temporary, path)', 'pass  # offset not committed', 'SHOW_ADVANCES_ONCE'),
-    ('watch ignores unread mail', 'if self.unread(target)[0]:', 'if False:', 'WATCH_UNREAD_AND_QUIET'),
-    ('queue run precedes reservation', '        requested()\n        runner = self.runner\n        default_runner = runner is run_command\n        try:\n            result = runner(\n                command + ["queue", "--thread", target.identity, "--message", line],\n                self.timeout)\n', '        runner = self.runner\n        default_runner = runner is run_command\n        try:\n            result = runner(\n                command + ["queue", "--thread", target.identity, "--message", line],\n                self.timeout)\n            requested()\n', 'QUEUE_REQUEST_PRECEDES_RUN'),
+    ('watch ignores unread mail', 'letters = self.unread(target)[0]', 'letters = []', 'WATCH_UNREAD_AND_QUIET'),
+    ('queue run precedes reservation', '        if spawn_guard is None:\n            requested()\n        runner = self.runner\n        default_runner = runner is run_command\n        if spawn_guard is not None and not default_runner:\n            raise Refused("Process-start guard requires the built-in queue runner")\n        argv = command + ["queue", "--thread", target.identity, "--message", line]\n        guarded_spawn = spawn_guard\n        if resume:\n            argv.append("--resume")\n\n            def guarded_spawn():\n                return spawn_guard(confirm_unloaded=self._confirm_unloaded)\n\n        try:\n            result = (runner(argv, self.timeout) if spawn_guard is None else\n                      runner(argv, self.timeout, spawn_guard=guarded_spawn))\n', '        runner = self.runner\n        default_runner = runner is run_command\n        if spawn_guard is not None and not default_runner:\n            raise Refused("Process-start guard requires the built-in queue runner")\n        argv = command + ["queue", "--thread", target.identity, "--message", line]\n        guarded_spawn = spawn_guard\n        if resume:\n            argv.append("--resume")\n\n            def guarded_spawn():\n                return spawn_guard(confirm_unloaded=self._confirm_unloaded)\n\n        try:\n            result = (runner(argv, self.timeout) if spawn_guard is None else\n                      runner(argv, self.timeout, spawn_guard=guarded_spawn))\n            if spawn_guard is None:\n                requested()\n', 'QUEUE_REQUEST_PRECEDES_RUN'),
     ('unknown outcome permits replay', 'elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:', 'elif row.get("status") == "OUTCOME_UNKNOWN":\n            attempts.pop(attempt, None)\n        elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:', 'UNKNOWN_HAS_NO_FALLBACK'),
     ('missing urgent falls back to queue', 'adapter = self.urgent if delivery == "urgent" else self.queue', 'adapter = (self.urgent or self.queue) if delivery == "urgent" else self.queue', 'URGENT_HAS_NO_BUNDLED_ROUTE'),
     ('invalid journal treated as empty', 'raise Refused("Incomplete or oversized journal record; inspect state")', 'return', 'INVALID_JOURNAL_NOT_EMPTY'),
@@ -1333,9 +1338,9 @@ REGRESSIONS = [
     ('self loses client namespace', 'return left == right', 'return left is not None and right is not None and left.identity == right.identity', 'SELF_USES_CLIENT_AND_FULL_ID'),
     ('self uses only ID prefix', 'return left == right', 'return left is not None and right is not None and left.client == right.client and left.identity[:8] == right.identity[:8]', 'SELF_USES_CLIENT_AND_FULL_ID'),
     ('pending request permits replay', 'elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:', 'elif row.get("status") in TERMINAL:', 'REQUESTED_IS_NOT_REPLAYED'),
-    ('ring appears before letter', 'append_record(paths["jsonl"], dict(ts=now(), line=line))\n        paths["ring"].touch()', 'paths["ring"].touch()\n        append_record(paths["jsonl"], dict(ts=now(), line=line))', 'LETTER_PRECEDES_RING'),
+    ('ring appears before letter', '            append_record(paths["jsonl"], dict(ts=now(), **row))\n            signal = self._ring(paths["ring"])', '            signal = self._ring(paths["ring"])\n            append_record(paths["jsonl"], dict(ts=now(), **row))', 'LETTER_PRECEDES_RING'),
     ('queue accepts another receiver', 'if code == 0 and match and match.group(2) == target.identity:', 'if code == 0 and match:', 'QUEUE_ECHO_IS_RECEIVER_BOUND'),
-    ('Claude explicit mode uses inbox', 'if delivery is not None:', 'if False:', 'CLAUDE_EXPLICIT_MODE_REFUSED'),
+    ('Claude explicit mode uses inbox', 'if self.owns_mailbox(target) and delivery is not None:', 'if False:', 'CLAUDE_EXPLICIT_MODE_REFUSED'),
     ('apparent success needs no reservation', 'requested_count != 1 or receipt.recipient_id != target.identity', 'False or receipt.recipient_id != target.identity', 'ADAPTER_RESERVATION_REQUIRED'),
     ('apparent success needs no receiver', 'requested_count != 1 or receipt.recipient_id != target.identity', 'requested_count != 1 or False', 'ADAPTER_RECEIVER_REQUIRED'),
     ('unique prefix removed', 'PREFIX = re.compile(r"[0-9a-f][0-9a-f-]{7,35}")', 'PREFIX = ID', 'UNIQUE_SHORT_PREFIX_RESOLVES'),
@@ -1344,11 +1349,11 @@ REGRESSIONS = [
     ('field character caps removed', 'if len(key) > 256 or len(sender) > 100 or len(note) > 1024:', 'if False:', 'FIELD_CHAR_LIMITS'),
     ('legacy refusal permits replay', 'elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:', 'elif row.get("status") in (TERMINAL - {"REFUSED"}) | {"REQUESTED", "RESERVED"}:', 'LEGACY_REFUSED_IS_HELD'),
     ('dedup ignores client namespace', 'if (row.get("client"), row.get("id"), row.get("key")) != (\n                target.client, target.identity, key):', 'if (row.get("id"), row.get("key")) != (target.identity, key):', 'DEDUP_CLIENT_NAMESPACE'),
-    ('cursor precedes output', '            out.write(json.dumps({"hookSpecificOutput": {\n                "hookEventName": event, "additionalContext": text}},\n                ensure_ascii=True) + "\\n")\n            out.flush()\n            # A crash between these writes leaves an explicit cursor mismatch.\n            self.save_cursor(paths["identity"], json.dumps(identity))\n            self.save_cursor(paths["offset"], str(end))\n', '            self.save_cursor(paths["identity"], json.dumps(identity))\n            self.save_cursor(paths["offset"], str(end))\n            out.write(json.dumps({"hookSpecificOutput": {\n                "hookEventName": event, "additionalContext": text}},\n                ensure_ascii=True) + "\\n")\n            out.flush()\n            # A crash between these writes leaves an explicit cursor mismatch.\n', 'OUTPUT_PRECEDES_CURSOR'),
+    ('cursor precedes output', "            out.write(json.dumps({\"hookSpecificOutput\": {\n                \"hookEventName\": event, \"additionalContext\": text}},\n                ensure_ascii=True) + \"\\n\")\n            out.flush()\n            self.save_cursor(paths[\"offset\"], json.dumps(identity))\n", "            self.save_cursor(paths[\"offset\"], json.dumps(identity))\n            out.write(json.dumps({\"hookSpecificOutput\": {\n                \"hookEventName\": event, \"additionalContext\": text}},\n                ensure_ascii=True) + \"\\n\")\n            out.flush()\n", 'OUTPUT_PRECEDES_CURSOR'),
     ('file identity dropped', '"file": [stat.st_dev, stat.st_ino]', '"file": [0, 0]', 'INBOX_REPLACEMENT_IS_BOUND'),
     ('prefix witness dropped', '"prefix_sha256": hashlib.sha256(prefix).hexdigest()', '"prefix_sha256": "unchecked"', 'CONSUMED_PREFIX_IS_BOUND'),
     ('legacy cursor auto-bound', 'if (start and identity is None) or (identity is not None and (', 'if False or (identity is not None and (', 'LEGACY_CURSOR_NOT_AUTOBOUND'),
-    ('cursor mismatch repaired silently', '            identity = json.loads(paths["identity"].read_text(encoding="utf-8"))', '            identity = json.loads(paths["identity"].read_text(encoding="utf-8"))\n            identity["offset"] = start', 'CURSOR_PAIR_MISMATCH_REFUSED'),
+    ('cursor mismatch repaired silently', "                identity = json.loads(paths[\"identity\"].read_text(encoding=\"utf-8\"))", "                identity = json.loads(paths[\"identity\"].read_text(encoding=\"utf-8\"))\n                identity[\"offset\"] = start", 'CURSOR_PAIR_MISMATCH_REFUSED'),
     ('pre-dispatch refusal holds key', 'not_started = not adapter_called or (\n                requested_count == 0 and (default_queue() or type(adapter) is Inbox))', 'not_started = False', 'PRE_DISPATCH_REFUSAL_CAN_RETRY'),
     ('child not-started treated as unknown', '        except NotStarted as error:\n            not_started = type(adapter) is CodexQueue and isinstance(error.__cause__, OSError)\n            receipt = Receipt("REFUSED", failure_detail(error))', '        except NotStarted as error:\n            not_started = False\n            receipt = Receipt("OUTCOME_UNKNOWN", failure_detail(error))', 'CHILD_START_IS_KNOWN_BOUNDARY'),
     ('all skipped CLI outcomes green', 'receipt.status == "SKIPPED" and receipt.held_status in\n                         {"STORED", "QUEUED", "THREAD_ACCEPTED"}', 'receipt.status == "SKIPPED"', 'SKIPPED_CLI_CODES_NAME_OUTCOME'),
@@ -1356,10 +1361,10 @@ REGRESSIONS = [
     ('watch words reversed', 'print("MAIL_READY" if ready else "QUIET")', 'print("QUIET" if ready else "MAIL_READY")', 'WATCH_CLI_WORDS'),
     ('BOM config refused', 'data = json.loads(path.read_text(encoding="utf-8-sig"))', 'data = json.loads(path.read_text(encoding="utf-8"))', 'BOM_CONFIG_ACCEPTED'),
     ('ambiguous Windows name allowed', 'if os.name == "nt" and name != Path(executable).name.lower():', 'if False:', 'WINDOWS_NAME_NORMALISATION'),
-    ('show bypasses watcher lock', 'with file_lock(paths["offset"]):\n            letters, end, identity = self._unread(target)', 'with __import__("contextlib").nullcontext():\n            letters, end, identity = self._unread(target)', 'OFFSET_ACCESS_SERIALISED'),
+    ('show bypasses watcher lock', "with file_lock(paths[\"offset\"]):\n            letters, _, identity = self._unread(target)", "with __import__(\"contextlib\").nullcontext():\n            letters, _, identity = self._unread(target)", 'OFFSET_ACCESS_SERIALISED'),
     ('append bypasses writer lock', 'with file_lock(path):\n        fd = os.open', 'path.parent.mkdir(parents=True, exist_ok=True)\n    with __import__("contextlib").nullcontext():\n        fd = os.open', 'APPEND_ACCESS_SERIALISED'),
     ('timed-out child not killed', '            process.kill()', '            pass  # no kill', 'TIMED_OUT_CHILD_KILLED'),
-    ('negative offset misclassified', 'if start < 0:', 'if False:', 'NEGATIVE_OFFSET_TYPED_DIAGNOSTIC'),
+    ('negative offset misclassified', 'if type(start) is not int or start < 0:', 'if type(start) is not int:', 'NEGATIVE_OFFSET_TYPED_DIAGNOSTIC'),
     ('deleted inbox silently empty', 'if start or identity is not None:', 'if False:', 'DELETED_INBOX_REFUSED'),
     ('queue nonzero accepted', 'if code == 0 and match and match.group(2) == target.identity:', 'if match and match.group(2) == target.identity:', 'QUEUE_NONZERO_NOT_ACKNOWLEDGED'),
     ('queue extra output accepted', 'match = re.fullmatch(r"Queued message (" + ID.pattern +', 'match = re.search(r"Queued message (" + ID.pattern +', 'QUEUE_SURROUNDING_TEXT_NOT_ACKNOWLEDGED'),
@@ -1370,16 +1375,16 @@ REGRESSIONS = [
     ('final refusal reported unknown', 'return Receipt("REFUSED" if receipt.status == "REFUSED" else "OUTCOME_UNKNOWN",', 'return Receipt("OUTCOME_UNKNOWN",', 'FINAL_JOURNAL_REFUSAL_RETAINED'),
     ('saved cursor truncation ignored', 'if start > stream.tell():', 'if False:', 'SAVED_CURSOR_TRUNCATION_REFUSED'),
     ('prefix witness cap mistaken for file size', 'if start > stream.tell():', 'if start > min(stream.tell(), 4096):', 'LARGE_CURSOR_GROWTH_READABLE'),
-    ('lock deadline extended', 'deadline = time.monotonic() + 30', 'deadline = time.monotonic() + 300', 'LOCK_DEADLINE_30_SECONDS'),
-    ('lock deadline shortened', 'deadline = time.monotonic() + 30', 'deadline = time.monotonic() + 20', 'LOCK_DEADLINE_30_SECONDS'),
+    ('lock deadline extended', 'deadline = time.monotonic() + (30 if wait else 0)', 'deadline = time.monotonic() + (300 if wait else 0)', 'LOCK_DEADLINE_30_SECONDS'),
+    ('lock deadline shortened', 'deadline = time.monotonic() + (30 if wait else 0)', 'deadline = time.monotonic() + (20 if wait else 0)', 'LOCK_DEADLINE_30_SECONDS'),
     ("queue default timeout changed", "class CodexQueue:\n    \"\"\"Configured executable only; exact receiver/item echo required.\"\"\"\n\n    def __init__(self, command, timeout=30, runner=None):", "class CodexQueue:\n    \"\"\"Configured executable only; exact receiver/item echo required.\"\"\"\n\n    def __init__(self, command, timeout=120, runner=None):", "QUEUE_DEFAULT_TIMEOUT_30_SECONDS"),
     ('configured timeout rejected', 'if not 0 < timeout <= 120:', 'if not 0 < timeout <= 30:', 'QUEUE_CONFIGURED_TIMEOUT_120_ALLOWED'),
-    ('show flush removed', '            out.flush()\n            # A crash', '            pass  # output was not flushed\n            # A crash', 'SHOW_FLUSH_PRECEDES_CURSOR'),
+    ('show flush removed', "            out.flush()\n            self.save_cursor(paths[\"offset\"], json.dumps(identity))", "            pass  # output was not flushed\n            self.save_cursor(paths[\"offset\"], json.dumps(identity))", 'SHOW_FLUSH_PRECEDES_CURSOR'),
     ('receipt output failure says refused', 'status=("RECEIPT_OUTPUT_FAILED" if receipt is not None else "REFUSED")', 'status="REFUSED"', 'CLI_WRITE_FAILURE_RETAINS_STORED'),
     ('completed receipt omitted from output failure', 'report["delivery_receipt"] = receipt.as_dict()', 'report["delivery_receipt"] = None', 'CLI_WRITE_FAILURE_RETAINS_STORED'),
     ('pre-send receipt not initialized', '    receipt = None\n    try:', '    # no initial receipt\n    try:', 'CLI_WRITE_FAILURE_RETAINS_STORED'),
-    ('send receipt not flushed', 'print(json.dumps(receipt.as_dict(), ensure_ascii=True), flush=True)', 'print(json.dumps(receipt.as_dict(), ensure_ascii=True))', 'CLI_FLUSH_FAILURE_RETAINS_STORED'),
-    ("held key masks unsupported mode", '        if delivery not in (None, "queue", "urgent"):\n            return Receipt("REFUSED", "Unsupported delivery mode")\n        if target.client == "claude":\n            if delivery is not None:\n                return Receipt("REFUSED", "Explicit Claude queue/urgent is unsupported")\n        return self._dispatch(target, key, sender, note, delivery)\n\n    def send_data(self, recipient, key, carrier, caller=None, data_only=False):\n        """Dispatch opaque bounded bytes; no notice wrapping or implied authority."""\n        _prepare_lens_for_call(self)\n        target = self.resolve(recipient)\n        if caller is not None and not isinstance(caller, Address):\n            raise Refused("caller must be a canonical runtime address")\n        if same_address(target, caller):\n            return Receipt("SELF", "Same client and full identity")\n        if type(key) is not str or not key or len(key) > 256 or "\\x00" in key:\n            raise Refused("Data key must be nonempty, NUL-free and at most 256 characters")\n        if type(carrier) is not bytes or not 0 < len(carrier) <= MAX_DATA:\n            raise Refused("Data carrier must contain 1..6144 bytes")\n        if type(data_only) is not bool:\n            raise Refused("data_only must be a boolean")\n        return self._dispatch(target, key, None, None, None, carrier, data_only)\n\n    def _dispatch(self, target, key, sender, note, delivery, carrier=None, data_only=False):\n        lock_key = hashlib.sha256(json.dumps(\n            [target.client, target.identity, key], ensure_ascii=True,\n            separators=(",", ":")).encode("utf-8")).hexdigest()\n        with file_lock(self.state / "send" / lock_key):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only)\n\n    def _send_locked(self, target, key, sender, note, delivery, carrier=None, data_only=False):\n        active_lens = _LENS.get()\n        _LENS.set(None)\n        journal = self.state / "journal.jsonl"\n        held = held_outcome(records(journal), target, key)\n        if held is not None:\n            return Receipt("SKIPPED", "Held " + held["status"] + ": " +\n                           str(held.get("detail", ""))[:200], held_status=held["status"])\n', '        return self._dispatch(target, key, sender, note, delivery)\n\n    def send_data(self, recipient, key, carrier, caller=None, data_only=False):\n        """Dispatch opaque bounded bytes; no notice wrapping or implied authority."""\n        _prepare_lens_for_call(self)\n        target = self.resolve(recipient)\n        if caller is not None and not isinstance(caller, Address):\n            raise Refused("caller must be a canonical runtime address")\n        if same_address(target, caller):\n            return Receipt("SELF", "Same client and full identity")\n        if type(key) is not str or not key or len(key) > 256 or "\\x00" in key:\n            raise Refused("Data key must be nonempty, NUL-free and at most 256 characters")\n        if type(carrier) is not bytes or not 0 < len(carrier) <= MAX_DATA:\n            raise Refused("Data carrier must contain 1..6144 bytes")\n        if type(data_only) is not bool:\n            raise Refused("data_only must be a boolean")\n        return self._dispatch(target, key, None, None, None, carrier, data_only)\n\n    def _dispatch(self, target, key, sender, note, delivery, carrier=None, data_only=False):\n        lock_key = hashlib.sha256(json.dumps(\n            [target.client, target.identity, key], ensure_ascii=True,\n            separators=(",", ":")).encode("utf-8")).hexdigest()\n        with file_lock(self.state / "send" / lock_key):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only)\n\n    def _send_locked(self, target, key, sender, note, delivery, carrier=None, data_only=False):\n        active_lens = _LENS.get()\n        _LENS.set(None)\n        journal = self.state / "journal.jsonl"\n        held = held_outcome(records(journal), target, key)\n        if held is not None:\n            return Receipt("SKIPPED", "Held " + held["status"] + ": " +\n                           str(held.get("detail", ""))[:200], held_status=held["status"])\n        if delivery not in (None, "queue", "urgent"):\n            return Receipt("REFUSED", "Unsupported delivery mode")\n        if target.client == "claude":\n            if delivery is not None:\n                return Receipt("REFUSED", "Explicit Claude queue/urgent is unsupported")\n', "CLAUDE_HELD_MODE_PREFLIGHT"),
+    ('send receipt not flushed', 'print(json.dumps(output, ensure_ascii=True), flush=True)', 'print(json.dumps(output, ensure_ascii=True))', 'CLI_FLUSH_FAILURE_RETAINS_STORED'),
+    ('held key masks unsupported mode', '        if delivery not in (None, "queue", "urgent"):\n            return Receipt("REFUSED", "Unsupported delivery mode")', '        if (delivery not in (None, "queue", "urgent")\n                or (self.owns_mailbox(target) and delivery is not None)):\n            early = held_outcome(records(self.state / "journal.jsonl"), target, key)\n            if early is not None:\n                return Receipt("SKIPPED", "Premature held result", held_status=early["status"])\n        if delivery not in (None, "queue", "urgent"):\n            return Receipt("REFUSED", "Unsupported delivery mode")', 'CLAUDE_HELD_MODE_PREFLIGHT'),
     ('short write acknowledged', 'if os.write(fd, encoded) != len(encoded):', 'if os.write(fd, encoded) < 0:', 'SHORT_WRITE_COUNT_NOT_ACKNOWLEDGED'),
     ('append after incomplete tail', 'if size and os.read(fd, 1) != b"\\n":', 'if False and size and os.read(fd, 1) != b"\\n":', 'INCOMPLETE_TAIL_BLOCKS_NEXT_APPEND'),
     ('all NotStarted releases hold', 'not_started = type(adapter) is CodexQueue and isinstance(error.__cause__, OSError)', 'not_started = True', 'URGENT_NOT_STARTED_PRESERVES_HOLD'),
@@ -1387,7 +1392,7 @@ REGRESSIONS = [
     ('subclass trusted as default', 'not_started = type(adapter) is CodexQueue and isinstance(error.__cause__, OSError)', 'not_started = isinstance(adapter, CodexQueue) and isinstance(error.__cause__, OSError)', 'QUEUE_SUBCLASS_NOT_STARTED_PRESERVES_HOLD'),
     ('creation proof cause ignored', 'and isinstance(error.__cause__, OSError)', 'and True', 'DEFAULT_QUEUE_NOT_STARTED_REQUIRES_CAUSE'),
     ('empty notification fields accepted', 'if not key or not sender:', 'if False:', 'NONEMPTY_FIELDS_PREFLIGHT'),
-    ('NUL notification fields accepted', 'if any("\\x00" in x for x in (key, sender, note)):', 'if False:', 'NUL_FIELDS_PREFLIGHT'),
+    ('NUL notification fields accepted', 'if any("\\x00" in value for value in (key, sender, note)):', 'if False:', 'NUL_FIELDS_PREFLIGHT'),
     ('nonfinite timeout accepted', 'not math.isfinite(timeout) or timeout < 0', 'timeout < 0', 'WATCH_TIMEOUT_REQUIRES_FINITE'),
     ('nonfinite poll accepted', 'not math.isfinite(poll) or poll <= 0', 'poll <= 0', 'WATCH_POLL_REQUIRES_FINITE'),
     ('relative state moves with process cwd', 'self.state = Path(state).resolve()', 'self.state = Path(state)', 'RELATIVE_CONFIG_STATE_STAYS_BOUND'),
@@ -1411,7 +1416,7 @@ REGRESSIONS = [
     ('supplied required receipt fields trusted', 'type(values[0]) is not str or type(values[1]) is not str', 'False', 'RECEIPT_FIELDS_ARE_DURABLE'),
     ('supplied optional receipt fields trusted', 'any(value is not None and type(value) is not str for value in values[2:])', 'False', 'RECEIPT_FIELDS_ARE_DURABLE'),
     ('supplied final payload not preflighted', '                encoded_record(dict(base, ts=now(), dispatch="POSSIBLE", **receipt.as_dict()))', '                pass  # final payload not preflighted', 'RECEIPT_FIELDS_ARE_DURABLE'),
-    ('supplied receipt not snapshotted', 'receipt = Receipt(*values)', 'receipt = receipt', 'RECEIPT_FIELDS_ARE_DURABLE'),
+    ('supplied receipt not snapshotted', 'receipt = Receipt(*values, signal=receipt.signal if stage_digest is not None else None)', 'receipt = receipt', 'RECEIPT_FIELDS_ARE_DURABLE'),
     ('copied diagnostic not UTF8 checked', '                detail.encode("utf-8")', '                pass  # UTF8 check removed', 'EXCEPTION_DETAIL_UTF8_DURABLE'),
     ('honest Unicode diagnostic discarded', '                detail.encode("utf-8")', '                detail.encode("ascii")', 'EXCEPTION_DETAIL_UTF8_DURABLE'),
     ('own receipt validation treated as adapter refusal', 'raise ValueError("Invalid transport receipt size") from None', 'raise', 'RECEIPT_FIELDS_ARE_DURABLE')
@@ -1446,9 +1451,9 @@ def locking(fd,*args):
         raise
 setattr(backend,attribute,locking)
 original_scan=m.Courier._send_locked
-def scan(self,*args):
+def scan(self,*args,**kwargs):
     signal('scan')
-    return original_scan(self,*args)
+    return original_scan(self,*args,**kwargs)
 m.Courier._send_locked=scan
 
 def adapter(target,line,requested):
@@ -1636,10 +1641,10 @@ CHECKS.extend([
     ('PREHOLD_FAILURE_BLOCKS_ENTRY',prehold_failure_blocks_entry),
 ])
 REGRESSIONS.extend([
-    ('retained request appended twice', '            append_record(journal, dict(base, ts=now(), status="REQUESTED"))\n            requested_count += 1', '            append_record(journal, dict(base, ts=now(), status="REQUESTED"))\n            append_record(journal, dict(base, ts=now(), status="REQUESTED"))\n            requested_count += 1', 'ADAPTER_RESERVATION_REQUIRED'),
+    ('retained request appended twice', '            if stage_notice is None:\n                append_record(journal, requested_row)\n            else:', '            if stage_notice is None:\n                append_record(journal, requested_row)\n                append_record(journal, requested_row)\n            else:', 'ADAPTER_RESERVATION_REQUIRED'),
     ('honest exact list rejected', 'if type(result) is not tuple and type(result) is not list:', 'if type(result) is not tuple:', 'QUEUE_RESULT_CONTAINER_PLAIN'),
-    ('same-key critical section bypassed', 'with file_lock(self.state / "send" / lock_key):', 'with __import__("contextlib").nullcontext():', 'SAME_KEY_SEND_SERIALISED'),
-    ('all delivery keys share one lock', 'with file_lock(self.state / "send" / lock_key):', 'with file_lock(self.state / "send" / "global"):', 'DISTINCT_KEY_SEND_PROGRESS'),
+    ('same-key critical section bypassed', '        with stage_lock, file_lock(lock):', '        with nullcontext():', 'SAME_KEY_SEND_SERIALISED'),
+    ('all delivery keys share one lock', '        with stage_lock, file_lock(lock):', '        with file_lock(self.state / "send" / "global"):', 'DISTINCT_KEY_SEND_PROGRESS'),
     ("supplied entry reservation removed", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "                if False:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "SUPPLIED_ENTRY_PREHELD"),
     ("failed supplied prehold ignored", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    try:\n                        append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))\n                    except OSError:\n                        pass", "PREHOLD_FAILURE_BLOCKS_ENTRY"),
 ])
@@ -1849,7 +1854,7 @@ CHECKS.extend([
     ('CLI_SEND_SAME_KEY_SERIALISED',cli_same_key_serialised),
 ])
 
-REGRESSIONS.extend([("ordinary send reacquires its own lock", "        with file_lock(self.state / \"send\" / lock_key):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only)", "        with file_lock(self.state / \"send\" / lock_key):\n            with file_lock(self.state / \"send\" / lock_key):\n                return self._send_locked(target, key, sender, note, delivery, carrier, data_only)", "ORDINARY_SEND_NO_SELF_LOCK"), ("recursive held fast path skips lock", "        with file_lock(self.state / \"send\" / lock_key):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only)", "        early_hold = held_outcome(records(self.state / \"journal.jsonl\"), target, key)\n        if early_hold is not None and early_hold[\"status\"] == \"RESERVED\":\n            return Receipt(\"SKIPPED\", \"Premature reserved fast path\", held_status=\"RESERVED\")\n        with file_lock(self.state / \"send\" / lock_key):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only)", "RECURSIVE_KEY_REFUSES"), ('reserved status omitted from replay fold', 'elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:', 'elif row.get("status") in TERMINAL | {"REQUESTED"}:', 'RESERVED_IS_NOT_REPLAYED'), ("prehold recorded as callback", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"REQUESTED\"))", "ADAPTER_RESERVATION_REQUIRED"), ('adapter type equality invoked before hold', 'if type(adapter) is not Inbox and type(adapter) is not CodexQueue:', 'if type(adapter) not in (Inbox, CodexQueue):', 'ADAPTER_TYPE_IDENTITY'), ('keyboard interruption releases attempt', '        except NotStarted as error:\n            not_started = type(adapter) is CodexQueue', '        except KeyboardInterrupt:\n            append_record(journal, dict(base, ts=now(), status="REFUSED", dispatch="NOT_STARTED"))\n            raise\n        except NotStarted as error:\n            not_started = type(adapter) is CodexQueue', 'KEYBOARD_INTERRUPT_PREHELD'), ("prehold refusal ignored", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    try:\n                        append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))\n                    except Refused:\n                        pass", "REFUSED_PREHOLD_BLOCKS_ENTRY"), ("CLI dispatch bypasses shared send lock", "receipt = courier.send(args.recipient, args.key, args.sender,\n                                       args.note, args.delivery)", "receipt = courier._send_locked(courier.resolve(args.recipient), args.key, args.sender,\n                                               args.note, args.delivery)", "CLI_SEND_SAME_KEY_SERIALISED")])
+REGRESSIONS.extend([('ordinary send reacquires its own lock', '        with stage_lock, file_lock(lock):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only,\n                                     stage_digest=stage_digest, stage_notice=stage_notice,\n                                     stage_storage=stage_storage, stage_offer=stage_offer)', '        with stage_lock, file_lock(lock):\n            with file_lock(lock):\n                return self._send_locked(target, key, sender, note, delivery, carrier, data_only,\n                                         stage_digest=stage_digest, stage_notice=stage_notice,\n                                         stage_storage=stage_storage, stage_offer=stage_offer)', 'ORDINARY_SEND_NO_SELF_LOCK'), ('recursive held fast path skips lock', '        with stage_lock, file_lock(lock):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only,\n                                     stage_digest=stage_digest, stage_notice=stage_notice,\n                                     stage_storage=stage_storage, stage_offer=stage_offer)', '        early_hold = held_outcome(records(self.state / "journal.jsonl"), target, key)\n        if early_hold is not None and early_hold["status"] == "RESERVED":\n            return Receipt("SKIPPED", "Premature reserved fast path", held_status="RESERVED")\n        with stage_lock, file_lock(lock):\n            return self._send_locked(target, key, sender, note, delivery, carrier, data_only,\n                                     stage_digest=stage_digest, stage_notice=stage_notice,\n                                     stage_storage=stage_storage, stage_offer=stage_offer)', 'RECURSIVE_KEY_REFUSES'), ('reserved status omitted from replay fold', 'elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:', 'elif row.get("status") in TERMINAL | {"REQUESTED"}:', 'RESERVED_IS_NOT_REPLAYED'), ("prehold recorded as callback", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"REQUESTED\"))", "ADAPTER_RESERVATION_REQUIRED"), ('adapter type equality invoked before hold', 'if type(adapter) is not Inbox and type(adapter) is not CodexQueue:', 'if type(adapter) not in (Inbox, CodexQueue):', 'ADAPTER_TYPE_IDENTITY'), ('keyboard interruption releases attempt', '        except NotStarted as error:\n            not_started = type(adapter) is CodexQueue', '        except KeyboardInterrupt:\n            append_record(journal, dict(base, ts=now(), status="REFUSED", dispatch="NOT_STARTED"))\n            raise\n        except NotStarted as error:\n            not_started = type(adapter) is CodexQueue', 'KEYBOARD_INTERRUPT_PREHELD'), ("prehold refusal ignored", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))", "                if type(adapter) is not Inbox and type(adapter) is not CodexQueue:\n                    try:\n                        append_record(journal, dict(base, ts=now(), status=\"RESERVED\"))\n                    except Refused:\n                        pass", "REFUSED_PREHOLD_BLOCKS_ENTRY"), ("CLI dispatch bypasses shared send lock", "receipt = courier.send(args.recipient, args.key, args.sender,\n                                       args.note, args.delivery)", "receipt = courier._send_locked(courier.resolve(args.recipient), args.key, args.sender,\n                                               args.note, args.delivery)", "CLI_SEND_SAME_KEY_SERIALISED")])
 
 
 # Text for a person on a stream that cannot encode it (a non-UTF-8 console or pipe).
@@ -2057,6 +2062,27 @@ REGRESSIONS.extend([
      'print("updated %s" % path, flush=True)', "INIT_REPORTED_ON_A_RESTRICTIVE_STDOUT"),
 ])
 
+
+
+def wrong_ring_path_type(m, root):
+    for client, sid in (("claude", A), ("codex", B)):
+        target = m.Address(client, sid)
+        inbox = m.Inbox(root, codex_mailbox=True)
+        ring = inbox.paths(target)["ring"]
+        ring.mkdir(parents=True)
+        stored = inbox(target, "synthetic", lambda: None)
+        require(stored.status == "STORED" and stored.signal == "RING_UNCONFIRMED")
+        letter, = inbox.read_batch(target)
+        require(inbox.change_pause(target, letter["id"]) == [letter["id"]])
+        require(inbox.read_batch(target) == [])
+        lifted = inbox.change_pause_receipt(target, letter["id"], resume=True)
+        require(lifted == {"resumed": 1, "ids": [letter["id"]], "signal": "RING_UNCONFIRMED"})
+        require(ring.is_dir() and inbox.read_batch(target) == [letter])
+
+
+CHECKS.append(("RING_WRONG_PATH_TYPE_PRESERVES_MAIL", wrong_ring_path_type))
+
+REGRESSIONS.append(('directory ring reported as updated', '    def _ring(path):\n        try:\n            try:\n                entry = path.lstat()\n            except FileNotFoundError:\n                path.touch(exist_ok=False)\n            else:\n                if not stat.S_ISREG(entry.st_mode):\n                    return "RING_UNCONFIRMED"\n                path.touch()\n            if stat.S_ISREG(path.lstat().st_mode):\n                return "RING_UPDATED"\n        except OSError:\n            pass\n        return "RING_UNCONFIRMED"\n', '    def _ring(path):\n        try:\n            path.touch()\n        except OSError:\n            return "RING_UNCONFIRMED"\n        return "RING_UPDATED"\n', 'RING_WRONG_PATH_TYPE_PRESERVES_MAIL'))
 
 def run_checks(m):
     global CURRENT

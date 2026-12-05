@@ -534,4 +534,4 @@ scope, expiry, revocation, and one-use, and keep effect-boundary checks. It
 must not prepend a lens to a signed carrier, must not treat an observation or
 a transport receipt as a permit, and must leave ledger admission and
 Spectrum/OTCS as separate optional integrations. See `example-observer.json`
-and, when that module is present, `docs/meta-coura.md`.
+and the [Meta-Coura protocol reference](https://github.com/petronushowcore-mx/meta-coura/blob/main/docs/meta-coura.md).

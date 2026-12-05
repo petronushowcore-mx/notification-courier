@@ -11,7 +11,7 @@ import errno
 import hashlib
 import io
 import math
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 import uuid
 import json
@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -52,6 +52,18 @@ _AFTER_PARTICIPANT_COMMIT = ContextVar("coura_after_participant_commit", default
 
 class Refused(Exception):
     """Explicit refusal; generic adapter exceptions do not establish no dispatch."""
+
+
+class StageNoticePaused(Refused):
+    """The exact stored letter is sleeping and no notice was reserved."""
+
+
+class StageNoticeOfferChanged(Refused):
+    """The operator's resumed letter was acknowledged, paused or resumed again."""
+
+
+class StageResumeStateChanged(Refused):
+    """The latest host observation no longer proves a cold recipient."""
 
 
 class NotStarted(Refused):
@@ -83,6 +95,8 @@ class Receipt:
     recipient_kind: str = None
     attempt_id: str = None
     observation: object = None
+    signal: str = None
+    native_signal: object = None
 
     def as_dict(self):
         result = dict(status=self.status, detail=self.detail,
@@ -94,6 +108,10 @@ class Receipt:
             result["attempt_id"] = self.attempt_id
         if self.observation is not None:
             result["observation"] = self.observation
+        if self.signal is not None:
+            result["signal"] = self.signal
+        if self.native_signal is not None:
+            result["native_signal"] = self.native_signal
         return result
 
 
@@ -143,12 +161,12 @@ def ensure_private_dir(path):
 
 
 @contextmanager
-def file_lock(path):
+def file_lock(path, *, wait=True):
     """Cooperating processes lock a permanent file: one byte on Windows, flock on POSIX."""
     path = Path(str(path) + ".lock")
     ensure_private_dir(path.parent)
     fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o600)
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + (30 if wait else 0)
     acquired = False
     try:
         if os.name == "nt":
@@ -303,7 +321,7 @@ def same_address(left, right):
     return left == right
 
 
-def held_outcome(rows, target, key):
+def held_outcome(rows, target, key, *, keep_not_started=False):
     attempts = {}
     for row in rows:
         if (row.get("client"), row.get("id"), row.get("key")) != (
@@ -312,7 +330,7 @@ def held_outcome(rows, target, key):
         # Rows written before attempt ids omit attempt. They share one bucket,
         # and a refusal in that bucket stays held.
         attempt = row.get("attempt", "unspecified")
-        if (row.get("status") == "REFUSED" and row.get("dispatch") == "NOT_STARTED"
+        if (not keep_not_started and row.get("status") == "REFUSED" and row.get("dispatch") == "NOT_STARTED"
                 and attempt != "unspecified"):
             attempts.pop(attempt, None)
         elif row.get("status") in TERMINAL | {"REQUESTED", "RESERVED"}:
@@ -320,37 +338,70 @@ def held_outcome(rows, target, key):
     return next(reversed(attempts.values()), None)
 
 
-class Inbox:
-    """Claude session inbox: JSON-lines letters, a numeric offset and an identity sidecar.
+def _uses_file_inbox(target, codex_mailbox):
+    return target.client == "claude" or target.client == "codex" and codex_mailbox
 
-    After each append, an empty sibling ``.ring`` file is touched so an external
-    host can watch one path. ``show`` and ``watch`` read the JSON-lines file and
+
+class Inbox:
+    """Claude session inbox: JSON-lines letters and an atomic offset/identity cursor.
+
+    After each append, Coura attempts to touch an empty sibling ``.ring`` file
+    so an external host can watch one path. A failed signal is described by the
+    storage receipt. ``show`` and ``watch`` read the JSON-lines file and
     the cursor. They do not read the ring, and the ring is not a second copy of
     the letter.
     """
 
     record_limit = MAX_RECORD
 
-    def __init__(self, state):
+    def __init__(self, state, *, codex_mailbox=False):
         self.root = Path(state) / "inbox"
+        self.codex_mailbox = codex_mailbox
+
+    def owns(self, target):
+        return _uses_file_inbox(target, self.codex_mailbox)
 
     @staticmethod
     def valid_row(row, target):
         return isinstance(row, dict) and isinstance(row.get("line"), str)
 
     def paths(self, target):
-        if target.client != "claude":
-            raise Refused("File inbox expects a Claude address")
-        return {part: self.root / (target.identity + "." + part)
+        if not self.owns(target):
+            raise Refused("This endpoint does not use a Coura file inbox")
+        prefix = target.identity if target.client == "claude" else "codex-" + target.identity
+        return {part: self.root / (prefix + "." + part)
                 for part in ("jsonl", "ring", "offset", "identity")}
 
-    def __call__(self, target, line, requested):
+    def __call__(self, target, line, requested, *, stage_storage_attempt=None):
         paths = self.paths(target)
-        requested()
-        append_record(paths["jsonl"], dict(ts=now(), line=line))
-        paths["ring"].touch()
-        return Receipt("STORED", "Letter stored; host wake and reading are separate",
-                       target.identity)
+        with file_lock(paths["offset"]):
+            row = {"line": line}
+            if stage_storage_attempt is not None:
+                row["stage_storage_attempt"] = stage_storage_attempt
+                encoded_record(dict(row, ts=now()))
+            requested()
+            append_record(paths["jsonl"], dict(ts=now(), **row))
+            signal = self._ring(paths["ring"])
+        detail = ("Letter stored; host wake and reading are separate" if signal == "RING_UPDATED"
+                  else "Letter stored; notification signal could not be updated")
+        return Receipt("STORED", detail, target.identity, signal=signal)
+
+    @staticmethod
+    def _ring(path):
+        try:
+            try:
+                entry = path.lstat()
+            except FileNotFoundError:
+                path.touch(exist_ok=False)
+            else:
+                if not stat.S_ISREG(entry.st_mode):
+                    return "RING_UNCONFIRMED"
+                path.touch()
+            if stat.S_ISREG(path.lstat().st_mode):
+                return "RING_UPDATED"
+        except OSError:
+            pass
+        return "RING_UNCONFIRMED"
 
     @staticmethod
     def fingerprint(stream, end):
@@ -362,50 +413,236 @@ class Inbox:
         return {"file": [stat.st_dev, stat.st_ino], "offset": end,
                 "prefix_sha256": hashlib.sha256(prefix).hexdigest()}
 
-    def _unread(self, target):
-        paths = self.paths(target)
+    @staticmethod
+    def _cursor(paths):
         try:
-            start = int(paths["offset"].read_text(encoding="utf-8"))
+            saved = paths["offset"].read_text(encoding="utf-8")
         except FileNotFoundError:
-            start = 0
-        if start < 0:
+            saved = "0"
+        if saved.lstrip().startswith("{"):
+            identity = json.loads(saved)
+            start = identity.get("offset")
+        else:
+            start = int(saved)
+            try:
+                identity = json.loads(paths["identity"].read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                identity = None
+        if type(start) is not int or start < 0:
             raise Refused("Invalid inbox offset")
-        try:
-            identity = json.loads(paths["identity"].read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            identity = None
         if (start and identity is None) or (identity is not None and (
                 not isinstance(identity, dict) or identity.get("offset") != start)):
             raise Refused("Inbox cursor is unbound; operator recovery required")
+        return start, identity
+
+    @staticmethod
+    def _letter_id(stat, end, raw):
+        prefix = f"{stat.st_dev}:{stat.st_ino}:{end}:".encode("ascii")
+        return hashlib.sha256(prefix + raw).hexdigest()
+
+    @staticmethod
+    def _holds(identity):
+        holds = identity.get("holds", {}) if identity is not None else {}
+        if not isinstance(holds, dict):
+            raise Refused("Invalid inbox pause state")
+        ends = set()
+        for ident, hold in holds.items():
+            if (not re.fullmatch(r"[a-f0-9]{64}", ident)
+                    or not isinstance(hold, dict) or set(hold) != {"start", "end", "offer"}
+                    or type(hold["start"]) is not int or type(hold["end"]) is not int
+                    or not 0 <= hold["start"] < hold["end"]
+                    or hold["end"] in ends
+                    or (hold["offer"] is not None and
+                        (not isinstance(hold["offer"], str)
+                         or not re.fullmatch(r"[a-f0-9]{64}", hold["offer"])))):
+                raise Refused("Invalid inbox pause entry")
+            ends.add(hold["end"])
+        return holds
+
+    def _read_letter(self, raw, target):
+        row = json.loads(raw.decode("utf-8"))
+        if not self.valid_row(row, target):
+            raise Refused("Invalid inbox record")
+        return row
+
+    def _unread(self, target, *, limit=MAX_BATCH, identify=False, metadata_only=False,
+                deadline=None, paused_only=False, locate=False, advance=True):
+        paths = self.paths(target)
+        start, identity = self._cursor(paths)
+        holds = self._holds(identity)
         letters, end = [], start
         if not paths["jsonl"].exists():
             if start or identity is not None:
                 raise Refused("Inbox missing after a recorded cursor")
             return letters, end, None
-        with file_lock(paths["jsonl"]), paths["jsonl"].open("rb") as stream:
+        with file_lock(paths["jsonl"], wait=deadline is None), paths["jsonl"].open("rb") as stream:
             stream.seek(0, os.SEEK_END)
             if start > stream.tell():
                 raise Refused("Inbox truncated; inspect offset before reading")
-            if identity is not None and identity != self.fingerprint(stream, start):
+            size = stream.tell()
+            if holds and max(hold["end"] for hold in holds.values()) > size:
+                raise Refused("Held inbox letter is missing")
+            binding = None if identity is None else {k: v for k, v in identity.items() if k != "holds"}
+            if binding is not None and binding != self.fingerprint(stream, start):
                 raise Refused("Inbox identity or consumed prefix changed")
-            stream.seek(start)
-            while len(letters) < MAX_BATCH:
-                raw = stream.readline(self.record_limit + 1)
-                if len(raw) > self.record_limit:
-                    raise Refused("Oversized inbox record")
-                if not raw or not raw.endswith(b"\n"):
-                    break
-                row = json.loads(raw.decode("utf-8"))
-                if not self.valid_row(row, target):
-                    raise Refused("Invalid inbox record")
+            file_stat = os.fstat(stream.fileno()) if identify or holds else None
+            consumed_holds = set()
+
+            def available():
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise Refused("Inbox scan exceeded the attention event budget")
+                return limit is None or len(letters) < limit
+
+            def add(row, ident, begin, finish, hold):
+                if identify:
+                    if metadata_only:
+                        row = {"id": ident, "stored_at": row.get("ts")}
+                        if hold is not None and hold["offer"] is not None:
+                            row["offer_id"] = hold["offer"]
+                    else:
+                        row = dict(row, id=ident)
+                        if locate:
+                            row["_position"] = (begin, finish)
                 letters.append(row)
-                end = stream.tell()
-            return letters, end, self.fingerprint(stream, end)
+                if hold is not None:
+                    consumed_holds.add(ident)
+
+            # Acknowledging newer mail may move the cursor past sleeping letters.
+            # Their exact positions and IDs let the same file supply a resumed letter.
+            for ident, hold in sorted(holds.items(), key=lambda item: item[1]["end"]):
+                begin, finish = hold["start"], hold["end"]
+                if not available():
+                    break
+                if paused_only:
+                    include = hold["offer"] is None
+                else:
+                    include = finish <= start and hold["offer"] is not None
+                if not include:
+                    continue
+                length = finish - begin
+                if length > self.record_limit or finish > size:
+                    raise Refused("Held inbox letter is missing")
+                stream.seek(begin)
+                raw = stream.read(length)
+                if not raw.endswith(b"\n") or self._letter_id(file_stat, finish, raw) != ident:
+                    raise Refused("Held inbox letter changed")
+                add(self._read_letter(raw, target), ident, begin, finish, hold)
+
+            if not paused_only:
+                holds_at_end = {hold["end"]: (ident, hold) for ident, hold in holds.items()}
+                stream.seek(start)
+                while available():
+                    begin = stream.tell()
+                    raw = stream.readline(self.record_limit + 1)
+                    if len(raw) > self.record_limit:
+                        raise Refused("Oversized inbox record")
+                    if not raw:
+                        break
+                    if not raw.endswith(b"\n"):
+                        if identify:
+                            raise Refused("Incomplete inbox record")
+                        break
+                    row = self._read_letter(raw, target)
+                    end = stream.tell()
+                    ident = self._letter_id(file_stat, end, raw) if file_stat is not None else None
+                    held_id, hold = holds_at_end.get(end, (None, None))
+                    if hold is not None:
+                        if held_id != ident or hold["start"] != begin:
+                            raise Refused("Held inbox letter changed")
+                        if hold["offer"] is None:
+                            continue
+                    add(row, ident, begin, end, hold)
+            saved_end = end if advance else start
+            next_identity = self.fingerprint(stream, saved_end)
+            remaining = {ident: hold for ident, hold in holds.items()
+                         if not advance or ident not in consumed_holds}
+            if remaining:
+                next_identity["holds"] = remaining
+            return letters, saved_end, next_identity
+
+    def change_pause(self, target, letter_id=None, *, resume=False):
+        """Park one available message or release one/all held messages in this inbox."""
+        return self.change_pause_receipt(target, letter_id, resume=resume)["ids"]
+
+    def change_pause_receipt(self, target, letter_id=None, *, resume=False):
+        if letter_id is None and not resume:
+            raise Refused("Pausing requires an exact letter ID")
+        paths = self.paths(target)
+        with file_lock(paths["offset"]):
+            rows, _, identity = self._unread(target, limit=None, identify=True,
+                                             paused_only=resume, locate=True, advance=False)
+            selected = [row for row in rows if letter_id is None or row["id"] == letter_id]
+            if letter_id is not None and not selected:
+                raise Refused("No such letter in the requested inbox state")
+            if selected:
+                holds = identity.setdefault("holds", {})
+                for row in selected:
+                    ident = row["id"]
+                    begin, end = row["_position"]
+                    holds[ident] = {"start": begin, "end": end,
+                                    "offer": hashlib.sha256(uuid.uuid4().bytes).hexdigest() if resume else None}
+                self.save_cursor(paths["offset"], json.dumps(identity))
+            ids = [row["id"] for row in selected]
+            receipt = {"resumed" if resume else "paused": len(ids), "ids": ids}
+            if resume:
+                receipt["signal"] = self._ring(paths["ring"]) if ids else "NOT_ATTEMPTED"
+            return receipt
 
     def unread(self, target):
         with file_lock(self.paths(target)["offset"]):
             letters, end, _ = self._unread(target)
             return letters, end
+
+    @contextmanager
+    def attention_snapshot(self, target, *, budget=None):
+        """Keep mailbox mutations outside a local attention publication."""
+        deadline = None if budget is None else time.monotonic() + budget
+        with file_lock(self.paths(target)["offset"], wait=deadline is None):
+            rows, _, _ = self._unread(target, limit=None, identify=True,
+                                      metadata_only=True, deadline=deadline)
+            yield rows
+
+    def attention_rows(self, target, *, budget=None):
+        """Read metadata without consuming mail. Hook callers leave on contention."""
+        with self.attention_snapshot(target, budget=budget) as rows:
+            return rows
+
+    def unique_stage_letter(self, target, attempt, letter_id):
+        return self.unique_stage_letters(target, {attempt: letter_id})
+
+    def unique_stage_letters(self, target, attempts):
+        """Check physical storage while the caller owns the offset lock."""
+        path = self.paths(target)["jsonl"]
+        found = set()
+        with file_lock(path), path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            while raw := stream.readline(self.record_limit + 1):
+                if len(raw) > self.record_limit or not raw.endswith(b"\n"):
+                    raise Refused("Incomplete or oversized inbox record")
+                attempt = self._read_letter(raw, target).get("stage_storage_attempt")
+                if isinstance(attempt, str) and attempt in attempts:
+                    if attempt in found or self._letter_id(stat, stream.tell(), raw) != attempts[attempt]:
+                        return False
+                    found.add(attempt)
+        return found == attempts.keys()
+
+    def read_batch(self, target, *, paused=False):
+        """Read an exact-ID prefix without advancing the existing cursor."""
+        with file_lock(self.paths(target)["offset"]):
+            rows, _, _ = self._unread(target, identify=True, paused_only=paused)
+            return rows
+
+    def ack_batch(self, target, ids):
+        """Acknowledge exactly an unread prefix; newly appended mail remains unread."""
+        if not ids or len(ids) > MAX_BATCH or len(set(ids)) != len(ids):
+            raise Refused("Invalid inbox acknowledgement ID list")
+        paths = self.paths(target)
+        with file_lock(paths["offset"]):
+            rows, _, identity = self._unread(target, limit=len(ids), identify=True)
+            if [row["id"] for row in rows] != ids:
+                raise Refused("Acknowledgement does not match the unread inbox prefix")
+            self.save_cursor(paths["offset"], json.dumps(identity))
+            return len(ids)
 
     @staticmethod
     def save_cursor(path, text):
@@ -424,31 +661,35 @@ class Inbox:
         out = sys.stdout if out is None else out
         paths = self.paths(target)
         with file_lock(paths["offset"]):
-            letters, end, identity = self._unread(target)
+            letters, _, identity = self._unread(target)
             if not letters:
                 return 0
             if text:
                 print_text(out, "\n".join(row["line"] for row in letters) + "\n")
-                self.save_cursor(paths["identity"], json.dumps(identity))
-                self.save_cursor(paths["offset"], str(end))
+                self.save_cursor(paths["offset"], json.dumps(identity))
                 return len(letters)
             text = "Notifications:\n" + "\n".join(row["line"] for row in letters)
             out.write(json.dumps({"hookSpecificOutput": {
                 "hookEventName": event, "additionalContext": text}},
                 ensure_ascii=True) + "\n")
             out.flush()
-            # A crash between these writes leaves an explicit cursor mismatch.
-            self.save_cursor(paths["identity"], json.dumps(identity))
-            self.save_cursor(paths["offset"], str(end))
+            self.save_cursor(paths["offset"], json.dumps(identity))
             return len(letters)
 
-    def watch(self, target, timeout=None, poll=2.0, on_ready=None):
+    def watch(self, target, timeout=None, poll=2.0, on_ready=None, *, desktop=False):
         if (not math.isfinite(poll) or poll <= 0 or
                 timeout is not None and (not math.isfinite(timeout) or timeout < 0)):
             raise Refused("Invalid watch interval")
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
-            if self.unread(target)[0]:
+            if desktop:
+                with file_lock(self.paths(target)["offset"]):
+                    letters, _, _ = self._unread(target)
+                    if letters:
+                        notify_unread(letters)
+            else:
+                letters = self.unread(target)[0]
+            if letters:
                 if on_ready is not None:
                     try:
                         on_ready()
@@ -463,7 +704,7 @@ class Inbox:
                 raise Refused("Invalid watch interval") from None
 
 
-def run_command(command, timeout, input_bytes=None):
+def run_command(command, timeout, input_bytes=None, *, spawn_guard=None):
     """Wait for the direct child, with file output rather than descendant pipes."""
     if input_bytes is not None and (type(input_bytes) is not bytes or len(input_bytes) > MAX_DATA_RECORD):
         raise Refused("Invalid bounded command input")
@@ -473,16 +714,21 @@ def run_command(command, timeout, input_bytes=None):
         if input_bytes is not None:
             source.write(input_bytes)
             source.seek(0)
-        try:
-            process = subprocess.Popen(command, stdin=source,
-                                       stdout=stdout, stderr=stderr, shell=False)
-        except OSError as error:
-            raise NotStarted("Command not started: " + str(error)) from error
+        guard = nullcontext() if spawn_guard is None else spawn_guard()
+        with guard:
+            try:
+                process = subprocess.Popen(command, stdin=source,
+                                           stdout=stdout, stderr=stderr, shell=False)
+            except OSError as error:
+                raise NotStarted("Command not started: " + str(error)) from error
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             process.kill()
-            process.wait(timeout=2)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired as error:
+                raise TimeoutError("Command timed out; child exit was not confirmed") from error
             raise TimeoutError("Command timed out; descendants are not managed") from None
         stdout.seek(0)
         stderr.seek(0)
@@ -516,22 +762,57 @@ class CodexQueue:
             raise Refused("queue timeout must be within 120 seconds")
         self.command, self.timeout = list(command), timeout
         self.runner = run_command if runner is None else runner
+        self._unloaded_probe = None
 
-    def __call__(self, target, line, requested):
+    @classmethod
+    def for_unloaded_recipient(cls, command, target, read_thread, *, host_id, timeout=30):
+        if (type(target) is not Address or target.client != "codex" or not callable(read_thread)
+                or type(host_id) is not str or not host_id):
+            raise Refused("Unloaded resume requires an exact Codex recipient and a host reader")
+        queue = cls(command, timeout=timeout)
+        queue._unloaded_probe = target, host_id, read_thread
+        return queue
+
+    def _confirm_unloaded(self, letter_id):
+        target, host, read_thread = self._unloaded_probe
+        try:
+            readback = read_thread(target.identity)
+        except (OSError, ValueError, TimeoutError) as error:
+            raise StageResumeStateChanged(letter_id) from error
+        item = readback.get("thread") if type(readback) is dict else None
+        status = item.get("status") if type(item) is dict else None
+        if (type(status) is not dict or item.get("id") != target.identity or item.get("kind") != "codex"
+                or item.get("hostId") != host or status.get("type") != "notLoaded"):
+            raise StageResumeStateChanged(letter_id)
+
+    def __call__(self, target, line, requested, *, spawn_guard=None):
         if target.client != "codex":
             raise Refused("Queue expects a Codex address")
         if not isinstance(line, str) or "\x00" in line:
             raise Refused("Queue notice must be a NUL-free string")
+        resume = self._unloaded_probe is not None
+        if resume and (spawn_guard is None or self._unloaded_probe[0] != target):
+            raise Refused("Unloaded resume requires the exact guarded stage")
         command = list(self.command)
         if self.runner is run_command:
             command = command_prefix(command)
-        requested()
+        if spawn_guard is None:
+            requested()
         runner = self.runner
         default_runner = runner is run_command
+        if spawn_guard is not None and not default_runner:
+            raise Refused("Process-start guard requires the built-in queue runner")
+        argv = command + ["queue", "--thread", target.identity, "--message", line]
+        guarded_spawn = spawn_guard
+        if resume:
+            argv.append("--resume")
+
+            def guarded_spawn():
+                return spawn_guard(confirm_unloaded=self._confirm_unloaded)
+
         try:
-            result = runner(
-                command + ["queue", "--thread", target.identity, "--message", line],
-                self.timeout)
+            result = (runner(argv, self.timeout) if spawn_guard is None else
+                      runner(argv, self.timeout, spawn_guard=guarded_spawn))
             if type(result) is not tuple and type(result) is not list:
                 raise ValueError("Queue runner must return three plain values")
             if len(result) != 3:
@@ -878,18 +1159,38 @@ def _attach_observation(courier, journal, offset, base, receipt, not_started, op
             observation = {"status": "CAPTURE_FAILED", "detail": failure_detail(error)}
     return Receipt(receipt.status, receipt.detail, receipt.recipient_id,
                    receipt.queue_item_id, receipt.held_status,
-                   receipt.recipient_kind, receipt.attempt_id, observation)
+                   receipt.recipient_kind, receipt.attempt_id, observation, receipt.signal)
 
 
 class Courier:
     def __init__(self, state, recipients, queue=None, urgent=None, adapters=None,
-                 lenses=None, lens_defaults=None, observer=None):
+                 lenses=None, lens_defaults=None, observer=None, codex_mailbox=False,
+                 mechanical_stage=None, mechanical_queue=None):
         self.state = Path(state).resolve()
         self.recipients = dict(recipients)
         if not all(isinstance(k, str) and k and ":" not in k and
                    isinstance(v, Address) for k, v in self.recipients.items()):
             raise Refused("Invalid recipient registry")
-        self.inbox, self.queue, self.urgent = Inbox(self.state), queue, urgent
+        if type(codex_mailbox) is not bool:
+            raise Refused("codex_mailbox must be a boolean")
+        self.codex_mailbox = codex_mailbox
+        self.inbox = Inbox(self.state, codex_mailbox=codex_mailbox)
+        self.queue, self.urgent = queue, urgent
+        self.mechanical_route = None
+        self.mechanical_queue = mechanical_queue
+        if mechanical_stage is not None:
+            if (not codex_mailbox or type(mechanical_queue) is not CodexQueue
+                    or type(mechanical_stage) is not dict
+                    or set(mechanical_stage) != {"requested", "recipient"}):
+                raise Refused("Mechanical stage requires an explicit Codex inbox and signal route")
+            original = self._full_stage_address(mechanical_stage["requested"])
+            alternate = self._full_stage_address(mechanical_stage["recipient"])
+            if (original.client != "codex" or alternate.client != "codex" or original == alternate
+                    or original not in self.recipients.values() or alternate not in self.recipients.values()):
+                raise Refused("Mechanical stage requires two distinct configured Codex addresses")
+            self.mechanical_route = original, alternate
+        elif mechanical_queue is not None:
+            raise Refused("Mechanical signal queue has no declared stage route")
         self.lenses = dict(BUILTIN_LENSES if lenses is None else lenses)
         self.lens_defaults = dict(lens_defaults or {})
         self.adapters = dict(adapters or {})
@@ -908,7 +1209,7 @@ class Courier:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict) or set(data) - {
                 "state_dir", "recipients", "codex_queue_command", "transports",
-                "lenses", "lens_defaults", "observer"}:
+                "lenses", "lens_defaults", "observer", "codex_mailbox", "mechanical_stage"}:
             raise Refused("Unknown configuration fields")
         if not isinstance(data.get("state_dir"), str) or not data["state_dir"]:
             raise Refused("Explicit state_dir required")
@@ -954,9 +1255,16 @@ class Courier:
         command = data.get("codex_queue_command")
         lenses, lens_defaults = load_lenses(data)
         observer = _observer_config(data, recipients)
-        return cls(state, recipients, queue=CodexQueue(command) if command else None,
+        codex_mailbox = data.get("codex_mailbox", False)
+        mechanical_stage = data.get("mechanical_stage")
+        if codex_mailbox and command is not None and mechanical_stage is None:
+            raise Refused("Choose a Coura Codex inbox or a native queue command")
+        queue = CodexQueue(command) if command else None
+        return cls(state, recipients, queue=queue if not codex_mailbox else None,
                    adapters=bindings, lenses=lenses, lens_defaults=lens_defaults,
-                   observer=observer)
+                   observer=observer, codex_mailbox=codex_mailbox,
+                   mechanical_stage=mechanical_stage,
+                   mechanical_queue=queue if mechanical_stage is not None else None)
 
     def resolve(self, recipient):
         if recipient in self.recipients:
@@ -985,20 +1293,325 @@ class Courier:
             raise Refused("caller must be a canonical runtime address")
         if same_address(target, caller):
             return Receipt("SELF", "Same client and full identity")
-        if not all(isinstance(x, str) for x in (key, sender, note)):
+        self._validate_notification(key, sender, note)
+        if delivery not in (None, "queue", "urgent"):
+            return Receipt("REFUSED", "Unsupported delivery mode")
+        if self.owns_mailbox(target) and delivery is not None:
+            if target.client == "claude":
+                return Receipt("REFUSED", "Explicit Claude queue/urgent is unsupported")
+            return Receipt("REFUSED", "Explicit queue/urgent requires a native Codex route")
+        return self._dispatch(target, key, sender, note, delivery)
+
+    @staticmethod
+    def _validate_notification(key, sender, note):
+        if not all(isinstance(value, str) for value in (key, sender, note)):
             raise Refused("Notification fields must be strings")
         if not key or not sender:
             raise Refused("Notification key and sender must not be empty")
         if len(key) > 256 or len(sender) > 100 or len(note) > 1024:
             raise Refused("Notification fields exceed declared limits")
-        if any("\x00" in x for x in (key, sender, note)):
+        if any("\x00" in value for value in (key, sender, note)):
             raise Refused("Notification fields must not contain NUL")
-        if delivery not in (None, "queue", "urgent"):
-            return Receipt("REFUSED", "Unsupported delivery mode")
-        if target.client == "claude":
-            if delivery is not None:
-                return Receipt("REFUSED", "Explicit Claude queue/urgent is unsupported")
-        return self._dispatch(target, key, sender, note, delivery)
+
+    @staticmethod
+    def _full_stage_address(value):
+        if type(value) is not str:
+            raise Refused("A complete mechanical stage address is required")
+        client, _, sid = value.partition(":")
+        if client not in ("codex", "claude"):
+            raise Refused("A complete mechanical stage address is required")
+        return Address(client, sid)
+
+    def send_stage(self, recipient, sender, stage_id, revision, evidence, result, *, mechanical=False):
+        """Hand off one completed revision to a Coura file inbox."""
+        if type(mechanical) is not bool:
+            raise Refused("Mechanical stage flag must be boolean")
+        if mechanical:
+            requested = self._full_stage_address(recipient)
+            self._full_stage_address(sender)
+            if self.mechanical_route is None or requested != self.mechanical_route[0]:
+                raise Refused("Mechanical stage recipient is outside the configured route")
+            target = self.mechanical_route[1]
+        else:
+            target = self.resolve(recipient)
+        _prepare_lens_for_call(self, sender, recipient, allow_default=True)
+        fields = {"stage_id": stage_id, "revision": revision,
+                  "evidence": evidence, "result": result}
+        for label, value in fields.items():
+            if not isinstance(value, str) or not value.strip():
+                raise Refused("Stage submission requires " + label)
+            if label != "result":
+                _bounded_label(value, label)
+        if "\x00" in result:
+            raise Refused("Stage result must not contain NUL")
+        identity = json.dumps([stage_id, revision], ensure_ascii=True)
+        key = "stage-v1." + hashlib.sha256(identity.encode("ascii")).hexdigest()
+        note = json.dumps(fields, ensure_ascii=False)
+        self._validate_notification(key, sender, note)
+        if not self.owns_mailbox(target):
+            return key, Receipt("REFUSED", "Stage submission requires a Coura file inbox")
+        identity = [sender, note, "mechanical"] if mechanical else [sender, note]
+        digest = hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode("ascii")).hexdigest()
+        stored = self._dispatch(target, key, sender, note, None, stage_digest=digest,
+                                stage_storage=mechanical)
+        if not mechanical:
+            return key, stored
+        if stored.status != "STORED" and not (stored.status == "SKIPPED" and stored.held_status == "STORED"):
+            return key, stored
+        return key, replace(stored, native_signal=self._stage_signal(target, key, sender, digest))
+
+    def _stage_signal(self, target, key, sender, digest, *, stage_offer=None):
+        signal_key = "stage-wake-v1." + key.split(".", 1)[1]
+        notice = self._dispatch(target, signal_key, sender,
+            "A completed stage is stored in this Coura inbox. Read " + key + " when safe.",
+            "queue", stage_notice=(key, digest), stage_offer=stage_offer)
+        if notice.native_signal is not None:
+            return notice.native_signal
+        previous = self._stage_signal_outcome(self.state / "journal.jsonl", target, signal_key)
+        if previous is None or (previous.get("stage_notice_key"), previous.get("stage_notice_sha256")) != (key, digest):
+            return {"status": "UNMEASURED", "queue_item_id": None, "letter_id": None}
+        status = previous["status"]
+        if status in {"RESERVED", "REQUESTED"}:
+            status = "OUTCOME_UNKNOWN"
+        return {"status": status, "queue_item_id": previous.get("queue_item_id"),
+                "letter_id": previous.get("stage_letter_id")}
+
+    def _stage_batch_path(self, attempt):
+        return self.state / "stage-batches" / (attempt + ".json")
+
+    def _stage_batch_members(self, target, row):
+        attempt, pin = row.get("attempt"), row["stage_batch_sha256"]
+        if (type(attempt) is not str or not re.fullmatch(r"[a-f0-9]{32}", attempt)
+                or row.get("key") != "stage-batch-v1." + attempt
+                or type(pin) is not str or not re.fullmatch(r"[a-f0-9]{64}", pin)):
+            raise Refused("Invalid stage batch receipt")
+        try:
+            raw = self._stage_batch_path(attempt).read_bytes()
+        except OSError as error:
+            raise Refused("Stage batch membership is unavailable") from error
+        if hashlib.sha256(raw).hexdigest() != pin:
+            raise Refused("Stage batch membership changed")
+        manifest = json.loads(raw)
+        if (type(manifest) is not dict or set(manifest) != {"client", "id", "attempt", "members"}
+                or (manifest["client"], manifest["id"], manifest["attempt"])
+                != (target.client, target.identity, attempt)):
+            raise Refused("Stage batch membership is addressed elsewhere")
+        members = manifest["members"]
+        if type(members) is not list or not members:
+            raise Refused("Stage batch membership is empty")
+        fields = {"key", "stage_notice_key", "stage_notice_sha256",
+                  "stage_letter_id", "stage_resume_offer", "stage_storage_attempt"}
+        keys, ids, attempts = set(), set(), set()
+        for member in members:
+            if (type(member) is not dict or set(member) != fields
+                    or any(type(value) is not str for value in member.values())
+                    or not re.fullmatch(r"stage-v1\.[a-f0-9]{64}", member["stage_notice_key"])
+                    or member["key"] != "stage-wake-v1." + member["stage_notice_key"].split(".", 1)[1]
+                    or any(not re.fullmatch(r"[a-f0-9]{64}", member[field])
+                           for field in ("stage_notice_sha256", "stage_letter_id", "stage_resume_offer"))
+                    or not re.fullmatch(r"[a-f0-9]{32}", member["stage_storage_attempt"])):
+                raise Refused("Invalid stage batch member")
+            keys.add(member["key"])
+            ids.add(member["stage_letter_id"])
+            attempts.add(member["stage_storage_attempt"])
+        if len(keys) != len(members) or len(ids) != len(members) or len(attempts) != len(members):
+            raise Refused("Duplicate stage batch member")
+        return members
+
+    def _stage_signal_rows(self, journal, target):
+        manifests = {}
+        for row in records(journal):
+            if (row.get("client"), row.get("id")) != (target.client, target.identity):
+                continue
+            if "stage_batch_sha256" not in row:
+                if isinstance(row.get("key"), str) and row["key"].startswith("stage-batch-v1."):
+                    raise Refused("Stage batch receipt lost its membership pin")
+                yield row
+                continue
+            attempt, pin = row.get("attempt"), row["stage_batch_sha256"]
+            if type(attempt) is not str or type(pin) is not str:
+                raise Refused("Invalid stage batch receipt")
+            if attempt not in manifests:
+                manifests[attempt] = pin, self._stage_batch_members(target, row)
+            previous_pin, members = manifests[attempt]
+            if pin != previous_pin or row.get("key") != "stage-batch-v1." + attempt:
+                raise Refused("Conflicting stage batch receipt")
+            for member in members:
+                yield {**row, **member}
+
+    def _stage_signal_outcome(self, journal, target, key):
+        return held_outcome(self._stage_signal_rows(journal, target), target, key, keep_not_started=True)
+
+    def signal_resumed_stage(self, target, letter_id):
+        """Signal a resumed mechanical letter through its existing route and key."""
+        if self.mechanical_route is None or target != self.mechanical_route[1]:
+            raise Refused("This inbox has no configured mechanical signal route")
+        if type(letter_id) is not str or not re.fullmatch(r"[a-f0-9]{64}", letter_id):
+            raise Refused("An exact resumed letter ID is required")
+        with file_lock(self.inbox.paths(target)["offset"]):
+            rows, _, identity = self.inbox._unread(target, limit=None, identify=True, advance=False)
+            selected = [row for row in rows if row["id"] == letter_id]
+            offer = self.inbox._holds(identity).get(letter_id, {}).get("offer")
+            if len(selected) != 1 or offer is None:
+                raise Refused("The exact letter is not active after an operator resume")
+            letter, = selected
+            attempt = letter.get("stage_storage_attempt")
+            if type(attempt) is not str or not re.fullmatch(r"[a-f0-9]{32}", attempt):
+                raise Refused("No bound mechanical storage attempt for this letter")
+            if not self.inbox.unique_stage_letter(target, attempt, letter_id):
+                raise Refused("The restored letter does not uniquely bind to its storage attempt")
+        body = hashlib.sha256(letter["line"].encode("utf-8")).hexdigest()
+        journal = self.state / "journal.jsonl"
+        matches = [row for row in records(journal)
+                   if (row.get("client"), row.get("id"), row.get("status"), row.get("attempt"))
+                   == (target.client, target.identity, "STORED", attempt)
+                   and row.get("stage_storage_bound") is True
+                   and row.get("attempted_body_sha256") == body
+                   and row.get("stage_letter_id", letter_id) == letter_id]
+        if len(matches) != 1:
+            raise Refused("The resumed letter has no unique storage receipt")
+        stored, = matches
+        key, digest, sender = stored.get("key"), stored.get("stage_payload_sha256"), stored.get("sender")
+        if (type(key) is not str or not re.fullmatch(r"stage-v1\.[a-f0-9]{64}", key)
+                or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise Refused("Invalid mechanical storage receipt")
+        self._full_stage_address(sender)
+        _prepare_lens_for_call(self)
+        return self._stage_signal(target, key, sender, digest, stage_offer=(letter_id, offer))
+
+    def signal_resumed_batch(self, target):
+        """Reserve one native signal for the exact eligible resumed stage members."""
+        if self.mechanical_route is None or target != self.mechanical_route[1]:
+            raise Refused("This inbox has no configured mechanical signal route")
+        if self.mechanical_queue.runner is not run_command:
+            raise Refused("Mechanical batch requires the built-in queue runner")
+        journal, offset = self.state / "journal.jsonl", self.inbox.paths(target)["offset"]
+        members = []
+        with file_lock(self._stage_signal_lock(target)), ExitStack() as stage_locks:
+            with file_lock(offset):
+                letters, _, cursor = self.inbox._unread(target, limit=None, identify=True, advance=False)
+                offers = self.inbox._holds(cursor)
+            receipts = {}
+            for row in records(journal):
+                if ((row.get("client"), row.get("id"), row.get("status"), row.get("stage_storage_bound"))
+                        == (target.client, target.identity, "STORED", True)):
+                    receipts.setdefault(row.get("attempt"), []).append(row)
+            for letter in letters:
+                letter_id = letter["id"]
+                offer = offers.get(letter_id, {}).get("offer")
+                attempt = letter.get("stage_storage_attempt")
+                if offer is None or attempt is None:
+                    continue
+                if type(attempt) is not str or not re.fullmatch(r"[a-f0-9]{32}", attempt):
+                    raise Refused("Invalid resumed stage storage attempt")
+                matching = receipts.get(attempt, [])
+                if len(matching) != 1:
+                    raise Refused("A resumed stage has no unique storage receipt")
+                stored, = matching
+                body = hashlib.sha256(letter["line"].encode("utf-8")).hexdigest()
+                stage_key, digest = stored.get("key"), stored.get("stage_payload_sha256")
+                if (stored.get("attempted_body_sha256") != body
+                        or stored.get("stage_letter_id", letter_id) != letter_id
+                        or type(stage_key) is not str or not re.fullmatch(r"stage-v1\.[a-f0-9]{64}", stage_key)
+                        or type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+                    raise Refused("A resumed stage differs from its storage receipt")
+                self._full_stage_address(stored.get("sender"))
+                signal_key = "stage-wake-v1." + stage_key.split(".", 1)[1]
+                members.append({"key": signal_key, "stage_notice_key": stage_key,
+                                "stage_notice_sha256": digest, "stage_letter_id": letter_id,
+                                "stage_resume_offer": offer, "stage_storage_attempt": attempt})
+            # Older senders use these locks and see only per-key journal rows.
+            for key in sorted({member["key"] for member in members}):
+                stage_locks.enter_context(file_lock(self._send_key_lock(target, key)))
+            pending, held = self._pending_stage_batch(target, journal, members)
+            if not pending:
+                return {"status": "NOT_ATTEMPTED", "queue_item_id": None, "ids": [], "held": held}
+            return self._dispatch_stage_batch(target, journal, offset, pending, held)
+
+    def _pending_stage_batch(self, target, journal, members):
+        stage_records = list(self._stage_signal_rows(journal, target))
+        pending, held = [], []
+        for member in members:
+            prior = held_outcome(stage_records, target, member["key"], keep_not_started=True)
+            if prior is None:
+                pending.append(member)
+                continue
+            letter_id = member["stage_letter_id"]
+            if ((prior.get("stage_notice_key"), prior.get("stage_notice_sha256"))
+                    != (member["stage_notice_key"], member["stage_notice_sha256"])
+                    or prior.get("stage_letter_id", letter_id) != letter_id):
+                raise Refused("A prior mechanical signal has a different storage binding")
+            status = prior["status"]
+            held.append({"letter_id": letter_id, "queue_item_id": prior.get("queue_item_id"),
+                         "status": "OUTCOME_UNKNOWN" if status in {"RESERVED", "REQUESTED"} else status})
+        return pending, held
+
+    @staticmethod
+    def _write_batch_receipt(journal, row, members):
+        append_record(journal, row)
+        # A failed reservation projection leaves no authority to start the child.
+        legacy = {key: value for key, value in row.items() if key != "stage_batch_sha256"}
+        for member in members:
+            append_record(journal, {**legacy, **member})
+
+    def _dispatch_stage_batch(self, target, journal, offset, members, held):
+        if self.mechanical_queue._unloaded_probe is not None:
+            raise Refused("Unloaded resume is scoped to one stage")
+        attempt = uuid.uuid4().hex
+        envelope = dict(client=target.client, id=target.identity, attempt=attempt)
+        manifest = json.dumps(dict(envelope, members=members),
+                              ensure_ascii=True, separators=(",", ":")).encode("ascii")
+        base = dict(envelope, key="stage-batch-v1." + attempt,
+                    stage_batch_sha256=hashlib.sha256(manifest).hexdigest())
+        ids = [row["stage_letter_id"] for row in members]
+        physical = {row["stage_storage_attempt"]: row["stage_letter_id"] for row in members}
+        reserved = False
+
+        @contextmanager
+        def spawn_guard():
+            nonlocal reserved
+            with file_lock(offset):
+                letters, _, cursor = self.inbox._unread(target, limit=None, identify=True, advance=False)
+                available = {row["id"]: row for row in letters}
+                offers = self.inbox._holds(cursor)
+                for member in members:
+                    letter_id = member["stage_letter_id"]
+                    if (available.get(letter_id, {}).get("stage_storage_attempt") != member["stage_storage_attempt"]
+                            or offers.get(letter_id, {}).get("offer") != member["stage_resume_offer"]):
+                        raise StageNoticeOfferChanged(letter_id)
+                if not self.inbox.unique_stage_letters(target, physical):
+                    raise Refused("Stage batch storage identity is no longer unique")
+                path = self._stage_batch_path(attempt)
+                ensure_private_dir(path.parent)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(manifest)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if self._stage_batch_members(target, base) != members:
+                    raise Refused("Stage batch membership readback failed")
+                self._write_batch_receipt(journal, dict(base, ts=now(), status="REQUESTED"), members)
+                reserved = True
+                yield
+
+        try:
+            receipt = self.mechanical_queue(target, "Read the resumed stage submissions in this Coura inbox when safe.",
+                                            None, spawn_guard=spawn_guard)
+        except StageNoticeOfferChanged:
+            return {"status": "RESUME_CHANGED", "queue_item_id": None, "ids": [], "held": held}
+        except NotStarted as error:
+            receipt = Receipt("REFUSED", failure_detail(error))
+        except Exception as error:
+            if not reserved:
+                raise
+            receipt = Receipt("OUTCOME_UNKNOWN", failure_detail(error))
+        dispatch = "NOT_STARTED" if receipt.status == "REFUSED" else "POSSIBLE"
+        try:
+            self._write_batch_receipt(
+                journal, dict(base, ts=now(), dispatch=dispatch, **receipt.as_dict()), members)
+        except (OSError, ValueError, Refused):
+            receipt = Receipt("OUTCOME_UNKNOWN", "Stage batch terminal receipt unavailable")
+        return {"status": receipt.status, "queue_item_id": receipt.queue_item_id, "ids": ids, "held": held}
 
     def send_data(self, recipient, key, carrier, caller=None, data_only=False):
         """Dispatch opaque bounded bytes; no notice wrapping or implied authority."""
@@ -1016,30 +1629,100 @@ class Courier:
             raise Refused("data_only must be a boolean")
         return self._dispatch(target, key, None, None, None, carrier, data_only)
 
-    def _dispatch(self, target, key, sender, note, delivery, carrier=None, data_only=False):
+    def _dispatch(self, target, key, sender, note, delivery, carrier=None, data_only=False,
+                  *, stage_digest=None, stage_notice=None, stage_storage=False, stage_offer=None):
+        stage_lock = file_lock(self._stage_signal_lock(target)) if stage_notice is not None else nullcontext()
+        lock = self._send_key_lock(target, key)
+        with stage_lock, file_lock(lock):
+            return self._send_locked(target, key, sender, note, delivery, carrier, data_only,
+                                     stage_digest=stage_digest, stage_notice=stage_notice,
+                                     stage_storage=stage_storage, stage_offer=stage_offer)
+
+    def _send_key_lock(self, target, key):
         lock_key = hashlib.sha256(json.dumps(
             [target.client, target.identity, key], ensure_ascii=True,
             separators=(",", ":")).encode("utf-8")).hexdigest()
-        with file_lock(self.state / "send" / lock_key):
-            return self._send_locked(target, key, sender, note, delivery, carrier, data_only)
+        return self.state / "send" / lock_key
 
-    def _send_locked(self, target, key, sender, note, delivery, carrier=None, data_only=False):
+    def _stage_signal_lock(self, target):
+        identity = hashlib.sha256((target.client + ":" + target.identity).encode("ascii")).hexdigest()
+        return self.state / "send" / ("stage-signal-" + identity)
+
+    def _stage_letter_id(self, target, storage, *, paused=False):
+        rows, _, _ = self.inbox._unread(target, limit=None, advance=False, identify=True,
+                                         paused_only=paused)
+        attempt = storage["attempt"] if storage.get("stage_storage_bound") is True else None
+        body_sha = storage.get("attempted_body_sha256")
+        if attempt is not None:
+            rows = [row for row in rows if row.get("stage_storage_attempt") == attempt]
+            if len(rows) != 1:
+                return None
+        ids = [row["id"] for row in rows
+               if hashlib.sha256(row["line"].encode("utf-8")).hexdigest() == body_sha]
+        if len(ids) != 1 or storage.get("stage_letter_id", ids[0]) != ids[0]:
+            return None
+        return ids[0]
+
+    def _recover_stage_storage(self, journal, target, held):
+        # The sender lock is already held. The original append and the cursor share this lock.
+        with file_lock(self.inbox.paths(target)["offset"]):
+            letter_id = self._stage_letter_id(target, held)
+            if letter_id is None:
+                return None
+            receipt = Receipt("STORED", "Recovered the original durable stage letter",
+                              target.identity, signal="RING_UNCONFIRMED")
+            append_record(journal, dict(held, ts=now(), dispatch="POSSIBLE",
+                                        stage_letter_id=letter_id, **receipt.as_dict()))
+        return receipt
+
+    def _send_locked(self, target, key, sender, note, delivery, carrier=None, data_only=False,
+                     *, stage_digest=None, stage_notice=None, stage_storage=False, stage_offer=None):
         active_lens = _LENS.get()
         _LENS.set(None)
         journal = self.state / "journal.jsonl"
-        held = held_outcome(records(journal), target, key)
-        if held is not None:
+        bound_storage = stage_storage and type(self.inbox) is Inbox
+
+        def duplicate(held):
+            if stage_digest is not None and held.get("stage_payload_sha256") != stage_digest:
+                return Receipt("REFUSED", "Stage revision already reserved for a different submission")
+            if (bound_storage and held["status"] == "REQUESTED"
+                    and held.get("stage_storage_bound") is True
+                    and isinstance(held.get("attempt"), str)
+                    and re.fullmatch(r"[a-f0-9]{32}", held["attempt"])):
+                try:
+                    recovered = self._recover_stage_storage(journal, target, held)
+                except (OSError, ValueError, Refused) as error:
+                    return Receipt("OUTCOME_UNKNOWN", "Stage storage recovery needs inspection: " +
+                                   failure_detail(error)[:200], held_status="REQUESTED")
+                if recovered is not None:
+                    return recovered
             return Receipt("SKIPPED", "Held " + held["status"] + ": " +
-                           str(held.get("detail", ""))[:200], held_status=held["status"])
+                           str(held.get("detail", ""))[:200], held_status=held["status"],
+                           queue_item_id=held.get("queue_item_id") if stage_notice is not None else None,
+                           signal=held.get("signal") if stage_digest is not None else None)
+
+        def read_hold(path):
+            if stage_notice is not None:
+                return self._stage_signal_outcome(path, target, key)
+            return held_outcome(records(path), target, key)
+
+        held = read_hold(journal)
+        if held is not None:
+            return duplicate(held)
         options = _DISPATCH.get()
         if type(options) is dict and options.get("journal"):
             journal = Path(options["journal"])
-            held = held_outcome(records(journal), target, key)
+            held = read_hold(journal)
             if held is not None:
-                return Receipt("SKIPPED", "Held " + held["status"] + ": " +
-                               str(held.get("detail", ""))[:200], held_status=held["status"])
+                return duplicate(held)
         base = dict(client=target.client, id=target.identity, key=key,
                     attempt=uuid.uuid4().hex)
+        if stage_digest is not None:
+            base["stage_payload_sha256"] = stage_digest
+        if bound_storage:
+            base["stage_storage_bound"] = True
+        if stage_notice is not None:
+            base["stage_notice_key"], base["stage_notice_sha256"] = stage_notice
         if sender is not None:
             base["sender"] = sender
         if active_lens is not None:
@@ -1064,12 +1747,66 @@ class Courier:
             encoded_record(dict(ts=now(), line=line))
         encoded_record(dict(base, ts=now(), status="REQUESTED"))
 
-        def requested():
+        def active_stage_snapshot(*, capture_offer=False):
+            stage_key, stage_hash = stage_notice
+            stored = held_outcome(records(journal), target, stage_key)
+            if (not stored or stored["status"] != "STORED"
+                    or stored.get("stage_payload_sha256") != stage_hash):
+                raise Refused("Mechanical signal needs the exact stored stage")
+            letter_id = self._stage_letter_id(target, stored)
+            current_offer = None
+            if stage_offer is not None or capture_offer:
+                _, cursor = self.inbox._cursor(self.inbox.paths(target))
+                current_offer = self.inbox._holds(cursor).get(letter_id, {}).get("offer")
+            if stage_offer is not None:
+                expected_id, expected_offer = stage_offer
+                if (letter_id != expected_id or current_offer != expected_offer
+                        or not self.inbox.unique_stage_letter(target, stored["attempt"], expected_id)):
+                    raise StageNoticeOfferChanged(expected_id)
+            paused_id = self._stage_letter_id(target, stored, paused=True)
+            if paused_id is not None:
+                if letter_id is not None:
+                    raise Refused("Mechanical signal stage matches more than one inbox record")
+                raise StageNoticePaused(paused_id)
+            if letter_id is None:
+                raise Refused("Mechanical signal stage is absent or not active")
+            return letter_id, stored["attempt"], current_offer
+
+        def requested(*, offset_held=False, observed_stage=None):
             nonlocal requested_count
             if requested_count:
                 raise ValueError("Transport requested twice")
-            append_record(journal, dict(base, ts=now(), status="REQUESTED"))
+            requested_row = dict(base, ts=now(), status="REQUESTED")
+            if stage_notice is None:
+                append_record(journal, requested_row)
+            else:
+                guard = nullcontext() if offset_held else file_lock(self.inbox.paths(target)["offset"])
+                with guard:
+                    current_stage = active_stage_snapshot(capture_offer=observed_stage is not None)
+                    if observed_stage is not None and current_stage != observed_stage:
+                        raise StageResumeStateChanged(observed_stage[0])
+                    base["stage_letter_id"] = requested_row["stage_letter_id"] = current_stage[0]
+                    append_record(journal, requested_row)
             requested_count += 1
+
+        @contextmanager
+        def stage_spawn(*, confirm_unloaded=None):
+            # The host observation can wait; a local pause or ACK must be able to proceed.
+            offset = self.inbox.paths(target)["offset"]
+            if confirm_unloaded is None:
+                with file_lock(offset):
+                    requested(offset_held=True)
+                    yield
+                return
+            with file_lock(offset):
+                observed_stage = active_stage_snapshot(capture_offer=True)
+            confirm_unloaded(observed_stage[0])
+            # A queued local lock wait would age the just-read host observation.
+            with try_file_lock(offset) as acquired:
+                if not acquired:
+                    raise StageResumeStateChanged(observed_stage[0])
+                requested(offset_held=True, observed_stage=observed_stage)
+                yield
 
         adapter = None
 
@@ -1096,20 +1833,28 @@ class Courier:
             else:
                 if carrier is not None:
                     raise Refused("Built-in Claude and Codex routes cannot carry a data payload")
-                if target.client == "claude":
+                inbox = self.owns_mailbox(target) and stage_notice is None
+                if inbox:
                     adapter = self.inbox
+                elif stage_notice is not None:
+                    adapter = self.mechanical_queue
                 else:
                     adapter = self.urgent if delivery == "urgent" else self.queue
-                    if adapter is None:
-                        raise Refused("No configured transport for this mode")
-                expected_status = ("STORED" if target.client == "claude" else
+                if adapter is None:
+                    raise Refused("No configured transport for this mode")
+                expected_status = ("STORED" if inbox else
                                    "THREAD_ACCEPTED" if delivery == "urgent" else "QUEUED")
                 # Exact built-ins reserve before effects; supplied code needs an earlier hold.
                 if type(adapter) is not Inbox and type(adapter) is not CodexQueue:
                     append_record(journal, dict(base, ts=now(), status="RESERVED"))
             adapter_called = True
-            receipt = (adapter(target, payload, requested, base["attempt"]) if configured else
-                       adapter(target, line, requested))
+            if bound_storage:
+                receipt = adapter(target, line, requested, stage_storage_attempt=base["attempt"])
+            elif stage_notice is not None and default_queue():
+                receipt = adapter(target, line, requested, spawn_guard=stage_spawn)
+            else:
+                receipt = (adapter(target, payload, requested, base["attempt"]) if configured else
+                           adapter(target, line, requested))
             if type(receipt) is not Receipt:
                 raise ValueError("Invalid transport receipt type")
             values = (receipt.status, receipt.detail, receipt.recipient_id,
@@ -1118,7 +1863,7 @@ class Courier:
             if (type(values[0]) is not str or type(values[1]) is not str or
                     any(value is not None and type(value) is not str for value in values[2:])):
                 raise ValueError("Invalid transport receipt fields")
-            receipt = Receipt(*values)
+            receipt = Receipt(*values, signal=receipt.signal if stage_digest is not None else None)
             if receipt.status not in TERMINAL:
                 raise ValueError("Invalid transport receipt status")
             try:
@@ -1132,6 +1877,22 @@ class Courier:
             if configured and receipt.status in {"STORED", "QUEUED", "THREAD_ACCEPTED"} and (
                     receipt.recipient_kind != target.client or receipt.attempt_id != base["attempt"]):
                 raise ValueError("Missing exact configured address or attempt echo")
+        except StageNoticeOfferChanged as error:
+            return Receipt("RESUME_CHANGED", "The operator resume no longer identifies an active letter",
+                           native_signal={"status": "RESUME_CHANGED", "queue_item_id": None,
+                                          "letter_id": error.args[0]})
+        except StageResumeStateChanged as error:
+            if stage_notice is not None and requested_count == 0:
+                return Receipt("RESUME_CHANGED", "Latest host state does not establish an unloaded recipient",
+                               native_signal={"status":"RESUME_CHANGED","queue_item_id":None,
+                                              "letter_id":error.args[0]})
+            receipt = Receipt("OUTCOME_UNKNOWN", failure_detail(error))
+        except StageNoticePaused as error:
+            if stage_notice is not None and requested_count == 0:
+                return Receipt("DEFERRED_PAUSED", "Mechanical signal deferred while its letter is paused",
+                               native_signal={"status":"DEFERRED_PAUSED","queue_item_id":None,
+                                              "letter_id":error.args[0]})
+            receipt = Receipt("OUTCOME_UNKNOWN" if adapter_called else "REFUSED", failure_detail(error))
         except NotStarted as error:
             not_started = type(adapter) is CodexQueue and isinstance(error.__cause__, OSError)
             receipt = Receipt("REFUSED", failure_detail(error))
@@ -1165,8 +1926,11 @@ class Courier:
         return receipt
 
 
+    def owns_mailbox(self, target):
+        return _uses_file_inbox(target, self.codex_mailbox)
+
     def reader(self, target):
-        if target.client == "claude":
+        if self.owns_mailbox(target):
             return self.inbox
         binding = self.adapters.get(target.client)
         if binding is None or type(binding.transport) is not DataInbox:
@@ -1665,8 +2429,7 @@ def desktop_notify(title, body, runner=None, system=None, which=None):
     return False
 
 
-def notify_unread(reader, target):
-    letters = reader.unread(target)[0]
+def notify_unread(letters):
     chunks = []
     for row in letters[:5]:
         if type(row) is dict and type(row.get("line")) is str:
@@ -1819,7 +2582,10 @@ def doctor(args):
             claude_aliases.append(alias)
             _doctor_inbox(checks, alias, state, state / "inbox", courier, resolved)
         elif resolved.client == "codex":
-            codex_aliases.append(alias)
+            if courier.owns_mailbox(resolved):
+                _doctor_inbox(checks, alias, state, state / "inbox", courier, resolved)
+            else:
+                codex_aliases.append(alias)
         else:
             binding = courier.adapters.get(resolved.client)
             transport = None if binding is None else binding.transport
@@ -2201,6 +2967,14 @@ def main(argv=None):
     send.add_argument("--reply-to")
     send.add_argument("--cause")
     send.add_argument("--local-task", help="Local association only. Not a sender-signed task id.")
+    stage = commands.add_parser("send-stage", help="Submit one completed revision to a file inbox")
+    stage.add_argument("recipient")
+    stage.add_argument("--sender", required=True)
+    stage.add_argument("--stage-id", required=True)
+    stage.add_argument("--revision", required=True)
+    stage.add_argument("--evidence", required=True)
+    stage.add_argument("--result", required=True)
+    stage.add_argument("--mechanical", action="store_true", help="Use the explicitly configured mechanical stage route")
     data = commands.add_parser("send-data")
     data.add_argument("recipient")
     data.add_argument("--key", required=True)
@@ -2213,6 +2987,25 @@ def main(argv=None):
     show.add_argument("--event", default="UserPromptSubmit")
     show.add_argument("--text", action="store_true",
                       help="Print decoded UTF-8 text. Omit this for machine JSON.")
+    read_batch = commands.add_parser("inbox-read", help="Read a Coura inbox without acknowledgement")
+    read_batch.add_argument("recipient")
+    read_batch.add_argument("--paused", action="store_true", help="Inspect sleeping letters")
+    pause = commands.add_parser("inbox-pause", help="Put one unread letter to sleep")
+    pause.add_argument("recipient")
+    pause.add_argument("--id", required=True, metavar="ID")
+    resume = commands.add_parser("inbox-resume", help="Return sleeping letters to the active inbox")
+    resume.add_argument("recipient")
+    selection = resume.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--id", metavar="ID")
+    selection.add_argument("--all", action="store_true")
+    signal_resumed = commands.add_parser("inbox-signal-resumed", help="Signal one resumed mechanical letter")
+    signal_resumed.add_argument("recipient")
+    selection = signal_resumed.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--id", metavar="ID")
+    selection.add_argument("--all", action="store_true")
+    ack_batch = commands.add_parser("inbox-ack", help="Acknowledge an exact active inbox prefix")
+    ack_batch.add_argument("recipient")
+    ack_batch.add_argument("--read", nargs="+", required=True, metavar="ID")
     watch = commands.add_parser("watch")
     watch.add_argument("recipient")
     watch.add_argument("--timeout", type=float)
@@ -2275,6 +3068,7 @@ def main(argv=None):
     log_parser.add_argument("--limit", type=int)
     log_parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
+    inbox_receipt = None
     receipt = None
     try:
         if args.command == "demo":
@@ -2312,7 +3106,7 @@ def main(argv=None):
             return _print_observer(module.sync(courier, args.batch))
         if args.command == "observer-run":
             return module.run_loop(courier, args.interval, args.batch)
-        if args.command in ("send", "send-data"):
+        if args.command in ("send", "send-data", "send-stage"):
             if getattr(args, "unique_key", False):
                 args.key = args.key + "/" + time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
             if getattr(args, "lens", None):
@@ -2322,15 +3116,24 @@ def main(argv=None):
             if extra is not None:
                 dispatch_token = _DISPATCH.set(extra)
             try:
+                stage_key = None
                 if args.command == "send":
                     receipt = courier.send(args.recipient, args.key, args.sender,
                                        args.note, args.delivery)
+                elif args.command == "send-stage":
+                    stage_key, receipt = courier.send_stage(
+                        args.recipient, args.sender, args.stage_id, args.revision,
+                        args.evidence, args.result, mechanical=args.mechanical)
                 else:
                     with Path(args.file).open("rb") as source:
                         carrier = source.read(MAX_DATA + 1)
                     receipt = courier.send_data(args.recipient, args.key, carrier,
                                                 data_only=args.data_only)
-                print(json.dumps(receipt.as_dict(), ensure_ascii=True), flush=True)
+                output = receipt.as_dict()
+                if stage_key is not None:
+                    output["key"] = stage_key
+                    output.setdefault("signal", "UNMEASURED")
+                print(json.dumps(output, ensure_ascii=True), flush=True)
                 return 0 if (receipt.status in {"STORED", "QUEUED", "THREAD_ACCEPTED", "SELF"} or
                              receipt.status == "SKIPPED" and receipt.held_status in
                          {"STORED", "QUEUED", "THREAD_ACCEPTED"}) else 1
@@ -2338,19 +3141,39 @@ def main(argv=None):
                 if dispatch_token is not None:
                     _DISPATCH.reset(dispatch_token)
         target = courier.resolve(args.recipient)
+        if args.command == "inbox-signal-resumed":
+            if args.all:
+                signal = courier.signal_resumed_batch(target)
+                inbox_receipt = {"native_signal": signal}
+            else:
+                signal = courier.signal_resumed_stage(target, args.id)
+                inbox_receipt = {"id": args.id, "native_signal": signal}
+            print(json.dumps(inbox_receipt, ensure_ascii=True), flush=True)
+            return 0 if signal["status"] in {"QUEUED", "NOT_ATTEMPTED"} else 1
+        if args.command in ("inbox-read", "inbox-ack", "inbox-pause", "inbox-resume"):
+            if not courier.owns_mailbox(target):
+                raise Refused("This endpoint uses its own mailbox; use its configured controls")
+            if args.command == "inbox-read":
+                rows = courier.inbox.read_batch(target, paused=args.paused)
+                print(json.dumps({"letters": rows}, ensure_ascii=True))
+            elif args.command == "inbox-ack":
+                count = courier.inbox.ack_batch(target, args.read)
+                inbox_receipt = {"read": count, "ids": args.read}
+            else:
+                resume = args.command == "inbox-resume"
+                inbox_receipt = courier.inbox.change_pause_receipt(target, args.id, resume=resume)
+            if inbox_receipt is not None:
+                print(json.dumps(inbox_receipt, ensure_ascii=True), flush=True)
+            return 0
         if args.command == "show":
             reader = courier.reader(target)
-            if target.client == "claude":
+            if reader is courier.inbox:
                 reader.show(target, args.event, text=args.text)
             else:
                 reader.show(target, text=args.text)
             return 0
         reader = courier.reader(target)
-        callback = None
-        if getattr(args, "desktop", False):
-            def callback(reader=reader, target=target):
-                notify_unread(reader, target)
-        ready = reader.watch(target, args.timeout, args.poll, callback)
+        ready = reader.watch(target, args.timeout, args.poll, desktop=args.desktop)
         print("MAIL_READY" if ready else "QUIET")
         return 0
     except (Refused, OSError, ValueError, TypeError) as error:
@@ -2358,6 +3181,11 @@ def main(argv=None):
                       detail=failure_detail(error))
         if receipt is not None:
             report["delivery_receipt"] = receipt.as_dict()
+        if inbox_receipt is not None:
+            signal = inbox_receipt.pop("signal", None)
+            report.update(status="INBOX_OUTPUT_FAILED", inbox_receipt=inbox_receipt)
+            if signal is not None:
+                report["signal"] = signal
         try:
             print(json.dumps(report, ensure_ascii=True), file=sys.stderr, flush=True)
         except (OSError, ValueError, TypeError):
@@ -2367,4 +3195,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # Keep one module identity for exception handlers used by the direct CLI.
+    sys.modules.setdefault("courier", sys.modules[__name__])
     raise SystemExit(main())
