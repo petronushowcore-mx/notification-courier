@@ -211,8 +211,8 @@
     },
     {
       "path": "tests/check_offline.py",
-      "bytes": 117063,
-      "sha256": "c19ea3fe6a6c2f822dcbf0d143200cf7b5c63306dec96a9f0841bc5d80c44f38"
+      "bytes": 117080,
+      "sha256": "d28ed30b31b96d2c3d0e7a6872ba147c10aae94069da5e96dbb137d01b9ff665"
     },
     {
       "path": "tests/check_remote.py",

@@ -4,7 +4,6 @@ import io
 import os
 import re
 import subprocess
-import threading
 import time
 from contextlib import contextmanager
 import json
@@ -547,47 +546,62 @@ def windows_names(m, root):
     finally:m.os,m.run_command,m.shutil.which=original_os,original_run,original_which
 
 
-def locked_operation(m, root, kind):
-    c=setup(m,root); t=c.resolve('writer'); paths=c.inbox.paths(t)
-    if kind=='offset':
-        c.inbox(t,'first',lambda:None); c.inbox.show(t,out=io.StringIO()); c.inbox(t,'second',lambda:None)
-    path=paths['offset'] if kind=='offset' else root/'append.jsonl'
-    child=r"""import importlib.util,sys
-p=sys.argv[1];spec=importlib.util.spec_from_file_location('child',p);m=importlib.util.module_from_spec(spec);sys.modules['child']=m;spec.loader.exec_module(m)
+def lock_is_free(m, path):
+    child = r"""import importlib.util
 from pathlib import Path
-with m.file_lock(Path(sys.argv[2])):
-    stream=Path(sys.argv[2]).open('rb') if sys.argv[3]=='offset' else None
-    try:
-        print('LOCKED',flush=True)
-        sys.stdin.readline()
-    finally:
-        if stream is not None:stream.close()
+import sys
+
+spec = importlib.util.spec_from_file_location('child', sys.argv[1])
+subject = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = subject
+spec.loader.exec_module(subject)
+with subject.try_file_lock(Path(sys.argv[2])) as acquired:
+    print('FREE' if acquired else 'HELD')
 """
-    proc=subprocess.Popen([sys.executable,'-B','-c',child,m.__file__,str(path),kind],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
-    finished=threading.Event(); errors=[]; output=io.StringIO()
-    def operation():
-        try:
-            if kind=='offset':c.inbox.show(t,out=output)
-            else:m.append_record(path,dict(line='notice'))
-        except Exception as e:errors.append(e)
-        finally:finished.set()
-    thread=threading.Thread(target=operation)
+    probe = subprocess.run([sys.executable, "-B", "-c", child, m.__file__, str(path)],
+                           capture_output=True, timeout=15, check=True)
+    state = probe.stdout.strip()
+    if state not in (b"FREE", b"HELD"):
+        raise RuntimeError("Lock probe returned an unexpected state")
+    return state == b"FREE"
+
+
+def observe_locked_call(m, path, owner, attribute, operation):
+    require(lock_is_free(m, path))
+    original = getattr(owner, attribute)
+    observations = []
+
+    def observe(*args, **kwargs):
+        observations.append(lock_is_free(m, path))
+        return original(*args, **kwargs)
+
+    setattr(owner, attribute, observe)
     try:
-        require(proc.stdout.readline().strip()==b'LOCKED')
-        thread.start();early=finished.wait(.15)
-        require(not early)
+        operation()
     finally:
-        proc.communicate(b'RELEASE\n',timeout=5)
-        if thread.ident is not None:thread.join(5)
-    require(finished.is_set() and not errors and proc.returncode==0)
-    if kind=='offset':
-        require(output.getvalue().count('hookSpecificOutput')==1)
-        require(c.inbox.unread(t)[0]==[])
-    else:require(json.loads(path.read_bytes())['line']=='notice')
+        setattr(owner, attribute, original)
+    require(observations == [False])
 
 
-def offset_lock(m,root):locked_operation(m,root,'offset')
-def append_lock(m,root):locked_operation(m,root,'append')
+def offset_lock(m, root):
+    c = setup(m, root)
+    target = c.resolve("writer")
+    c.inbox(target, "first", lambda: None)
+    c.inbox.show(target, out=io.StringIO())
+    c.inbox(target, "second", lambda: None)
+    path = c.inbox.paths(target)["offset"]
+    output = io.StringIO()
+    observe_locked_call(m, path, c.inbox, "_unread",
+                        lambda: c.inbox.show(target, out=output))
+    require(output.getvalue().count("hookSpecificOutput") == 1)
+    require(c.inbox.unread(target)[0] == [])
+
+
+def append_lock(m, root):
+    path = root / "append.jsonl"
+    observe_locked_call(m, path, m, "_finish_append",
+                        lambda: m.append_record(path, dict(line="notice")))
+    require(json.loads(path.read_bytes())["line"] == "notice")
 
 
 def distinct_keys(m, root):
